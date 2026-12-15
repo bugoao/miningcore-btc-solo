@@ -1,0 +1,14 @@
+**/.git
+**/.vs
+**/bin
+**/obj
+**/build
+**/artifacts
+**/data
+**/pending-blocks
+**/failed-blocks
+**/*.log
+**/*.user
+config*.json
+**/*.md
+!README.md
