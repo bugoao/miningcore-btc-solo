@@ -15,7 +15,8 @@ internal static class ChainRecoveryChecks
     public static async Task RunAsync()
     {
         CheckConfigBounds();
-        await Task.WhenAll(CheckRollbackAsync(), CheckOutageAsync(), CheckFastTimeoutAsync(), CheckQuietLongpollAsync());
+        await Task.WhenAll(CheckRollbackAsync(), CheckOutageAsync(), CheckFastTimeoutAsync(), CheckQuietLongpollAsync(),
+            CheckLateTemplateAfterTipChangeAsync());
         Console.WriteLine("PASS verified rollback, old GBT rejection, outage recovery and P2P-fast timeout");
     }
 
@@ -77,6 +78,44 @@ internal static class ChainRecoveryChecks
         catch (InvalidOperationException ex) when (ex.Message.Contains("does not match Core tip")) { }
         if (!ReferenceEquals(engine.ActiveMiningJob, current))
             throw new InvalidOperationException("late same-height GBT replaced a newer confirmed tip");
+    }
+
+    private static async Task CheckLateTemplateAfterTipChangeAsync()
+    {
+        await using var node = new TestNode(grace: 6);
+        var engine = node.Engine;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            await engine.StartAsync(cts.Token);
+            await AssertNotifyAsync(engine, 102, node.Parent);
+            var original = engine.ActiveMiningJob;
+            var held = node.HoldNextTemplateAsync();
+            var late = engine.RefreshDirectAsync(TemplateSource.ZmqHashblock, cts.Token);
+            var releaseOld = await held.WaitAsync(cts.Token);
+
+            node.Height = 101;
+            node.Parent = new string('b', 64);
+            var replacement = node.HoldNextTemplateAsync();
+            while (node.Probes == 0 || node.Metrics.LastRefreshOk)
+                await Task.Delay(10, cts.Token);
+            var stopped = engine.MiningSuspended && !engine.TryUseActiveMiningJob(_ => { });
+            releaseOld();
+            try { await late; }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("does not match Core tip")) { }
+
+            var releaseNew = await replacement.WaitAsync(cts.Token);
+            if (node.Metrics.LastRefreshOk || !engine.MiningSuspended || engine.TryUseActiveMiningJob(_ => { }) ||
+                engine.FindJob(original.JobKey).Status != JobLookupStatus.Expired)
+                throw new InvalidOperationException("late GBT resumed stale work after a verified tip change");
+            if (!stopped)
+                throw new InvalidOperationException("tip mismatch left the old job available during the outage grace period");
+            releaseNew();
+            await AssertNotifyAsync(engine, 101, node.Parent);
+            if (!node.Metrics.LastRefreshOk || engine.MiningSuspended)
+                throw new InvalidOperationException("verified rollback did not restore readiness");
+        }
+        finally { cts.Cancel(); }
     }
 
     private static async Task CheckQuietLongpollAsync()
@@ -211,9 +250,9 @@ internal static class ChainRecoveryChecks
         return cfg;
     }
 
-    private static TemplateEngine CreateEngine(AppConfig cfg, BitcoinRpcClient rpc)
+    private static TemplateEngine CreateEngine(AppConfig cfg, BitcoinRpcClient rpc, MetricsStore? metrics = null)
     {
-        var metrics = new MetricsStore();
+        metrics ??= new MetricsStore();
         return new TemplateEngine(cfg, rpc, metrics, new BlockSubmitQueue(cfg, rpc, metrics));
     }
 
@@ -223,6 +262,8 @@ internal static class ChainRecoveryChecks
         private readonly HttpListener _listener = new();
         private readonly BitcoinRpcClient _rpc;
         private readonly Task _server;
+        private TaskCompletionSource<Action>? _heldTemplate;
+        public readonly MetricsStore Metrics = new();
         public readonly TemplateEngine Engine;
         public readonly uint Now = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         public volatile string Parent = new('a', 64);
@@ -243,8 +284,15 @@ internal static class ChainRecoveryChecks
             _listener.Prefixes.Add(url);
             _listener.Start();
             _rpc = new BitcoinRpcClient(url, "test", "test");
-            Engine = CreateEngine(cfg, _rpc);
+            Engine = CreateEngine(cfg, _rpc, Metrics);
             _server = ServeAsync();
+        }
+
+        public Task<Action> HoldNextTemplateAsync()
+        {
+            var held = new TaskCompletionSource<Action>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Interlocked.Exchange(ref _heldTemplate, held);
+            return held.Task;
         }
 
         public Task RefreshAsync() => Engine.RefreshDirectAsync(TemplateSource.ZmqHashblock, CancellationToken.None)
@@ -278,6 +326,11 @@ internal static class ChainRecoveryChecks
                 };
                 var error = Offline ? new { code = -1, message = "test outage" } : null;
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(new { result = Offline ? null : result, error, id = 1 });
+                if (method == "getblocktemplate" && Interlocked.Exchange(ref _heldTemplate, null) is { } held)
+                {
+                    held.SetResult(() => context.Response.Close(bytes, willBlock: true));
+                    continue;
+                }
                 context.Response.ContentLength64 = bytes.Length;
                 await context.Response.OutputStream.WriteAsync(bytes);
                 context.Response.Close();

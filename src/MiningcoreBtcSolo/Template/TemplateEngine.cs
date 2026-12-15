@@ -509,18 +509,34 @@ public sealed class TemplateEngine
                         probe.CancelAfter(intervalMs);
                         var tip = await _rpc.CallAsync<string>("getbestblockhash", Array.Empty<object>(), probe.Token)
                             .ConfigureAwait(false);
-                        lock (_jobLock)
+                        if (!IsHash256Hex(tip))
+                            throw new InvalidOperationException("invalid Core tip hash");
+
+                        // Do not invalidate a generation between its final check and publication.
+                        await _refreshSem.WaitAsync(ct).ConfigureAwait(false);
+                        try
                         {
-                            if (_appliedGbtGeneration != generation)
-                                continue;
-                            if (!MiningSuspended && _metrics.LastRefreshOk &&
-                                string.Equals(tip, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase))
+                            lock (_jobLock)
                             {
-                                RenewRpcDeadline();
-                                continue;
+                                if (_appliedGbtGeneration != generation)
+                                    continue;
+                                var matchesAuthority = string.Equals(tip, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase);
+                                if (!MiningSuspended && _metrics.LastRefreshOk && matchesAuthority)
+                                {
+                                    RenewRpcDeadline();
+                                    continue;
+                                }
+                                if (!matchesAuthority && !string.Equals(tip, _active.PrevhashBe, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    // A known wrong parent gets no outage grace. Expiry forces even
+                                    // an identical late GBT through height/hash verification and clean recovery.
+                                    Volatile.Write(ref _rpcDeadlineMs, long.MinValue);
+                                    _appliedGbtGeneration++;
+                                }
+                                _metrics.LastRefreshOk = false;
                             }
-                            _metrics.LastRefreshOk = false;
                         }
+                        finally { _refreshSem.Release(); }
                     }
                     await RefreshDirectAsync(TemplateSource.LongpollFallback, ct).ConfigureAwait(false);
                 }

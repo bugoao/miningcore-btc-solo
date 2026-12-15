@@ -305,7 +305,8 @@ later announcements of an already active tip do not create another job.
 | `duplicate` | Core already knows the block. Chain membership is checked separately. |
 | `prev-blk-not-found` | Retry on an authoritative chain update or the backoff timer, whichever comes first. |
 | `inconclusive` / `duplicate-inconclusive` | Uncertain; persist candidate and retry; never archive as a consensus rejection |
-| Other string | Rejected; archive hex under `failed-blocks/` |
+| Missing, mismatched or non-string request ID, duplicate JSON fields, or blank result string | Treat the response as invalid and retry, even if it appears to report success. |
+| Other nonblank string with a matching ID | Rejected. Archive hex under `failed-blocks/`. |
 | RPC / network error or invalid response | Keep the recovery file and retry independently with backoff. |
 
 ## Regtest validation (pre-mainnet)
@@ -456,6 +457,7 @@ it with `share_accepted_ack_queued` reveals responses lost to slow or closed con
 `blocks_pending`, `blocks_retrying` (in backoff), `block_persist_failures` and
 `block_first_submit_avg_ms` (queue admission to the first RPC call, excluding
 replays and network time). A successful submission increments `blocks_accepted`.
+The candidate leaves `blocks_pending` before the post-submit template refresh.
 Use `/api/blocks` to check chain membership. A positive confirmation count means
 `active_chain`, −1 means `orphaned`, and an unavailable or unverified result is
 `unknown`. New results are checked on a two-second timer and rechecked every

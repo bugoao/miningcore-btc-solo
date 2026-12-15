@@ -2302,6 +2302,9 @@ static (string BlockHex, string Hash) CreateQueueTestBlock(byte seed)
     return (Hex.Encode(block), Hex.Encode(Hex.ReverseCopy(hashLe)));
 }
 
+static byte[] SubmitReply(JsonDocument request, string? result = null) =>
+    JsonSerializer.SerializeToUtf8Bytes(new { result, error = (object?)null, id = request.RootElement.GetProperty("id") });
+
 static async Task RunConcurrentSubmissionCheckAsync()
 {
     var root = Directory.CreateTempSubdirectory("solo-concurrent-submit-").FullName;
@@ -2326,8 +2329,9 @@ static async Task RunConcurrentSubmissionCheckAsync()
         using var request = await JsonDocument.ParseAsync(stalled.Request.InputStream);
         if (request.RootElement.GetProperty("params")[0].GetString() != first.BlockHex)
             throw new InvalidOperationException("unexpected first RPC payload");
-        stalled.Response.ContentLength64 = 15;
-        await stalled.Response.OutputStream.WriteAsync("{\""u8.ToArray());
+        var firstReply = SubmitReply(request);
+        stalled.Response.ContentLength64 = firstReply.Length;
+        await stalled.Response.OutputStream.WriteAsync(firstReply.AsMemory(0, 2));
         await Task.WhenAll(ack, duplicate).WaitAsync(deadline);
         var firstPath = Path.Combine(queue.PendingDir, first.Hash + ".json");
         var durableAtAck = File.Exists(firstPath);
@@ -2339,14 +2343,14 @@ static async Task RunConcurrentSubmissionCheckAsync()
         using var body = await JsonDocument.ParseAsync(context.Request.InputStream);
         if (body.RootElement.GetProperty("params")[0].GetString() != second.BlockHex)
             throw new InvalidOperationException("duplicate hash created a second in-flight submission");
-        context.Response.Close("{\"result\":null}"u8.ToArray(), false);
+        context.Response.Close(SubmitReply(body), false);
         if (!durableAtAck)
             throw new InvalidOperationException("candidate acknowledged without Core acceptance or durable copy");
         AssertPendingBlockFile(firstPath, first.Hash);
         using var saved = JsonDocument.Parse(await File.ReadAllBytesAsync(firstPath));
         if (saved.RootElement.GetProperty("blockHex").GetString() != first.BlockHex)
             throw new InvalidOperationException("persisted block changed across a buffer boundary");
-        await stalled.Response.OutputStream.WriteAsync("result\":null}"u8.ToArray());
+        await stalled.Response.OutputStream.WriteAsync(firstReply.AsMemory(2));
         stalled.Response.Close();
         await queue.StopAsync(deadline).WaitAsync(deadline + deadline);
         if (metrics.BlocksAccepted != 2 || Directory.EnumerateFiles(queue.PendingDir).Any())
@@ -2452,8 +2456,7 @@ static async Task RunDelayedRetryShutdownCheckAsync()
             if (body.RootElement.GetProperty("method").GetString() != "submitblock")
                 throw new InvalidOperationException("delayed retry test received a non-submitblock request");
 
-            var response = Encoding.UTF8.GetBytes(
-                "{\"result\":\"prev-blk-not-found\",\"error\":null,\"id\":\"1\"}");
+            var response = SubmitReply(body, "prev-blk-not-found");
             context.Response.ContentType = "application/json";
             context.Response.ContentLength64 = response.Length;
             await context.Response.OutputStream.WriteAsync(response);
@@ -2620,8 +2623,7 @@ static async Task RunPendingTempRecoveryCheckAsync()
                 if (request.RootElement.GetProperty("method").GetString() != "submitblock")
                     throw new InvalidOperationException("temp recovery issued a non-submitblock request");
                 submittedBlocks.Add(request.RootElement.GetProperty("params")[0].GetString()!);
-                var response = Encoding.UTF8.GetBytes(
-                    $"{{\"result\":null,\"error\":null,\"id\":\"{i + 1}\"}}");
+                var response = SubmitReply(request);
                 context.Response.ContentType = "application/json";
                 context.Response.ContentLength64 = response.Length;
                 await context.Response.OutputStream.WriteAsync(response);
@@ -2805,6 +2807,7 @@ static async Task RunSafetyRegressionChecksAsync()
     RunMerkleRootCacheChecks();
     RunMetricsWindowChecks();
     await RunSubmitBlockContentChecksAsync();
+    await Task.WhenAll(RunSubmitReplyCheckAsync(false), RunSubmitReplyCheckAsync(true), RunPendingHookCheckAsync());
     await RunInconclusiveRetryCheckAsync();
     await RunMissingParentRetryCheckAsync();
     RunDuplicateShareChecks();
@@ -3777,8 +3780,7 @@ static async Task RunSubmitBlockContentChecksAsync()
             using var body = await JsonDocument.ParseAsync(context.Request.InputStream);
             if (body.RootElement.GetProperty("params")[0].GetString() != expected[i])
                 throw new InvalidOperationException("submitblock HTTP body was truncated or changed");
-            var response = Encoding.UTF8.GetBytes(
-                $"{{\"result\":null,\"error\":null,\"id\":\"{i + 1}\"}}");
+            var response = SubmitReply(body);
             context.Response.ContentType = "application/json";
             context.Response.ContentLength64 = response.Length;
             await context.Response.OutputStream.WriteAsync(response);
@@ -3801,7 +3803,8 @@ static async Task RunSubmitBlockContentChecksAsync()
     var malformedServerTask = Task.Run(async () =>
     {
         var context = await malformedListener.GetContextAsync();
-        var response = Encoding.UTF8.GetBytes("{\"error\":null,\"id\":\"2\"}");
+        using var body = await JsonDocument.ParseAsync(context.Request.InputStream);
+        var response = JsonSerializer.SerializeToUtf8Bytes(new { error = (object?)null, id = body.RootElement.GetProperty("id") });
         context.Response.ContentType = "application/json";
         context.Response.ContentLength64 = response.Length;
         await context.Response.OutputStream.WriteAsync(response);
@@ -3823,6 +3826,122 @@ static async Task RunSubmitBlockContentChecksAsync()
     malformedListener.Stop();
     if (!missingResultRejected)
         throw new InvalidOperationException("submitblock response without result was accepted");
+}
+
+static async Task RunSubmitReplyCheckAsync(bool storageOffline)
+{
+    var root = Directory.CreateTempSubdirectory("solo-submit-reply-");
+    var url = $"http://127.0.0.1:{GetFreeTcpPort()}/";
+    using var listener = new HttpListener();
+    listener.Prefixes.Add(url);
+    listener.Start();
+    using var rpc = new BitcoinRpcClient(url, "unused", "unused");
+    var metrics = new MetricsStore();
+    var queue = new BlockSubmitQueue(OfflineConfig(root.FullName), rpc, metrics, [0, 10], 10);
+    var block = CreateQueueTestBlock(15);
+    var timeout = TimeSpan.FromSeconds(5);
+    try
+    {
+        await queue.StartAsync(CancellationToken.None);
+        if (storageOffline)
+        {
+            Directory.Delete(queue.PendingDir);
+            File.WriteAllText(queue.PendingDir, "storage offline");
+        }
+        var ack = storageOffline
+            ? queue.EnqueueFoundBlockAsync(new BlockCandidate(Hex.Decode(block.BlockHex)), block.Hash, 101)
+            : queue.EnqueueFoundBlockAsync(block.BlockHex, block.Hash, 101);
+        var path = Path.Combine(queue.PendingDir, block.Hash + ".json");
+        if (!storageOffline)
+        {
+            await ack.WaitAsync(timeout);
+            AssertPendingBlockFile(path, block.Hash);
+        }
+        foreach (var fault in new[] { "wrong", "missing", "numeric", "null", "ambiguous", "reject", "empty", "blank", "valid" })
+        {
+            var context = await listener.GetContextAsync().WaitAsync(timeout);
+            using var body = await JsonDocument.ParseAsync(context.Request.InputStream);
+            var id = body.RootElement.GetProperty("id");
+            if (body.RootElement.GetProperty("params")[0].GetString() != block.BlockHex)
+                throw new InvalidOperationException("retry changed the candidate");
+            var response = fault switch
+            {
+                "wrong" => "{\"id\":\"other\",\"result\":null}"u8.ToArray(),
+                "missing" => "{\"result\":null}"u8.ToArray(),
+                "numeric" => Encoding.UTF8.GetBytes($"{{\"id\":{id.GetString()},\"result\":null}}"),
+                "null" => "{\"id\":null,\"result\":null}"u8.ToArray(),
+                "ambiguous" => Encoding.UTF8.GetBytes($"{{\"id\":\"other\",\"id\":{id.GetRawText()},\"result\":null}}"),
+                "reject" => "{\"id\":\"other\",\"result\":\"bad-cb-amount\"}"u8.ToArray(),
+                "empty" => SubmitReply(body, ""),
+                "blank" => SubmitReply(body, "   "),
+                _ => SubmitReply(body),
+            };
+            if (metrics.BlocksAccepted != 0 || metrics.BlocksPending != 1 || (!storageOffline && !File.Exists(path)))
+                throw new InvalidOperationException("malformed reply finalized the candidate");
+            context.Response.Close(response, false);
+            if (fault != "wrong" || !storageOffline) continue;
+            try
+            {
+                await ack.WaitAsync(timeout);
+                throw new InvalidOperationException("wrong RPC ID acknowledged an unsaved candidate");
+            }
+            catch (IOException) { }
+        }
+        var elapsed = Stopwatch.StartNew();
+        while (metrics.BlocksPending != 0 && elapsed.Elapsed < timeout) await Task.Delay(10);
+        if (metrics.BlocksAccepted != 1 || metrics.BlocksPending != 0 || File.Exists(path))
+            throw new InvalidOperationException("matching RPC reply did not complete exactly one candidate");
+        Console.WriteLine($"PASS submitblock ID and blank result retries, storageOffline={storageOffline}");
+    }
+    finally
+    {
+        if (File.Exists(queue.PendingDir)) File.Delete(queue.PendingDir);
+        await queue.StopAsync(TimeSpan.Zero);
+        root.Delete(recursive: true);
+    }
+}
+
+static async Task RunPendingHookCheckAsync()
+{
+    var root = Directory.CreateTempSubdirectory("solo-submit-hook-");
+    var url = $"http://127.0.0.1:{GetFreeTcpPort()}/";
+    using var listener = new HttpListener();
+    listener.Prefixes.Add(url);
+    listener.Start();
+    using var rpc = new BitcoinRpcClient(url, "unused", "unused");
+    var metrics = new MetricsStore();
+    var queue = new BlockSubmitQueue(OfflineConfig(root.FullName), rpc, metrics);
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    queue.SetOnAccepted(ct => { started.SetResult(); return release.Task.WaitAsync(ct); });
+    var timeout = TimeSpan.FromSeconds(5);
+    try
+    {
+        await queue.StartAsync(CancellationToken.None);
+        var block = CreateQueueTestBlock(16);
+        await queue.EnqueueFoundBlockAsync(block.BlockHex, block.Hash, 101).WaitAsync(timeout);
+        var context = await listener.GetContextAsync().WaitAsync(timeout);
+        using var request = await JsonDocument.ParseAsync(context.Request.InputStream);
+        context.Response.Close(SubmitReply(request), false);
+        await started.Task.WaitAsync(timeout);
+        if (metrics.BlocksPending != 0 || metrics.BlocksAccepted != 1 || Directory.EnumerateFiles(queue.PendingDir).Any())
+            throw new InvalidOperationException("accepted candidate still pending during post-submit refresh");
+        await queue.EnqueueFoundBlockAsync(block.BlockHex, block.Hash, 101).WaitAsync(timeout);
+        if (metrics.BlocksPending != 0)
+            throw new InvalidOperationException("duplicate started a second submission during post-submit refresh");
+        var stopping = queue.StopAsync(timeout);
+        if (stopping.IsCompleted) throw new InvalidOperationException("shutdown did not wait for the post-submit hook");
+        release.SetResult();
+        await stopping.WaitAsync(timeout);
+        if (metrics.BlocksPending != 0) throw new InvalidOperationException("pending decremented twice");
+        Console.WriteLine("PASS terminal count during blocked post-submit hook");
+    }
+    finally
+    {
+        release.TrySetResult();
+        await queue.StopAsync(TimeSpan.Zero);
+        root.Delete(recursive: true);
+    }
 }
 
 static async Task RunMissingParentRetryCheckAsync()
@@ -3848,10 +3967,7 @@ static async Task RunMissingParentRetryCheckAsync()
             if (body.RootElement.GetProperty("method").GetString() != "submitblock")
                 throw new InvalidOperationException("parent retry server received a non-submitblock request");
 
-            var json = attempt == 1
-                ? "{\"result\":\"prev-blk-not-found\",\"error\":null,\"id\":\"1\"}"
-                : "{\"result\":null,\"error\":null,\"id\":\"2\"}";
-            var response = Encoding.UTF8.GetBytes(json);
+            var response = SubmitReply(body, attempt == 1 ? "prev-blk-not-found" : null);
             context.Response.ContentType = "application/json";
             context.Response.ContentLength64 = response.Length;
             await context.Response.OutputStream.WriteAsync(response);
@@ -3935,10 +4051,7 @@ static async Task RunInconclusiveRetryCheckAsync()
                 await allowAcceptance.Task;
             }
 
-            var json = attempt == 1
-                ? "{\"result\":\"inconclusive\",\"error\":null,\"id\":\"1\"}"
-                : "{\"result\":null,\"error\":null,\"id\":\"2\"}";
-            var response = Encoding.UTF8.GetBytes(json);
+            var response = SubmitReply(body, attempt == 1 ? "inconclusive" : null);
             context.Response.ContentType = "application/json";
             context.Response.ContentLength64 = response.Length;
             await context.Response.OutputStream.WriteAsync(response);
@@ -6006,6 +6119,9 @@ static async Task RunOwnedCoreRestartRecoveryAsync(
         await client.AuthorizeAsync("restart-worker", "x");
         await client.WaitForDifficultyAsync(TimeSpan.FromSeconds(5));
         var beforeRestart = await client.WaitForJobAsync(TimeSpan.FromSeconds(30));
+        await WaitForConfiguredP2pPeerAsync(
+            apiPort, p2pAdminUuid, "127.0.0.1:18444", minimumConnections: 1,
+            TimeSpan.FromSeconds(20));
 
         await StopOwnedBitcoindGracefullyAsync(
             currentBitcoind, workDir, datadir, rpcUrl, rpc);
@@ -6032,6 +6148,13 @@ static async Task RunOwnedCoreRestartRecoveryAsync(
         await ChainGuard.VerifyAsync(
             new AppConfig { NetworkName = "regtest" }, rpc, CancellationToken.None);
 
+        // Core can serve RPC before its notification clients have reconnected.
+        // Complete the peer reconnect check before publishing the one-shot test block.
+        var p2pPeer = await WaitForConfiguredP2pPeerAsync(
+            apiPort, p2pAdminUuid, "127.0.0.1:18444", minimumConnections: 2,
+            TimeSpan.FromSeconds(20));
+        Console.WriteLine(
+            $"P2P peer reconnected state={p2pPeer.State} connections={p2pPeer.ConnectionCount}");
         var reconnectJobTask = client.WaitForJobAsync(
             candidate => candidate.CleanJobs && candidate.JobId != beforeRestart.JobId,
             TimeSpan.FromSeconds(30));
@@ -6056,11 +6179,6 @@ static async Task RunOwnedCoreRestartRecoveryAsync(
                     line.Contains(generatedHash, StringComparison.OrdinalIgnoreCase),
             "ZMQ hashblock matching Core after restart",
             TimeSpan.FromSeconds(20));
-        var p2pPeer = await WaitForConfiguredP2pPeerAsync(
-            apiPort, p2pAdminUuid, "127.0.0.1:18444", minimumConnections: 2,
-            TimeSpan.FromSeconds(20));
-        Console.WriteLine(
-            $"P2P peer reconnected state={p2pPeer.State} connections={p2pPeer.ConnectionCount}");
 
         var mined = MineStratumJob(
             reconnectedJob, extranonce1, maxNonces: 50_000_000,

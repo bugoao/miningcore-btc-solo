@@ -293,6 +293,7 @@ public sealed class BlockSubmitQueue
         var first = !pending.FromDisk;
         var attempt = 0;
         var terminal = false;
+        var countedPending = true;
         try
         {
             while (true)
@@ -350,7 +351,12 @@ public sealed class BlockSubmitQueue
                     SoloLog.Info(result == null ? "submitblock accepted" : "submitblock duplicate",
                         ("height", pending.Height), ("hash", pending.Hash));
                     if (result == null)
+                    {
+                        // Keep the worker registered for deduplication and shutdown during refresh.
+                        Interlocked.Decrement(ref _metrics.BlocksPending);
+                        countedPending = false;
                         await InvokeOnAcceptedAsync(_rpcCts.Token).ConfigureAwait(false);
+                    }
                     return;
                 }
 
@@ -414,7 +420,8 @@ public sealed class BlockSubmitQueue
             }
             lock (_lifecycleLock)
                 _active.Remove(pending.Hash);
-            Interlocked.Decrement(ref _metrics.BlocksPending);
+            if (countedPending)
+                Interlocked.Decrement(ref _metrics.BlocksPending);
         }
     }
 

@@ -92,14 +92,19 @@ public sealed class BitcoinRpcClient : IDisposable
             SubmitBlockRpcContent.Create(Interlocked.Increment(ref _id), block.Bytes), ct);
     }
 
-    private Task<string?> SubmitBlockCoreAsync(HttpContent content, CancellationToken ct) =>
-        SendAsync(_submitTimeout, "submitblock", content, ReadSubmitResultAsync, ct);
+    private Task<string?> SubmitBlockCoreAsync(SubmitBlockRpcContent content, CancellationToken ct) =>
+        SendAsync(_submitTimeout, "submitblock", content,
+            (resp, _, token) => ReadSubmitResultAsync(resp, content.RequestId, token), ct);
 
-    private static async Task<string?> ReadSubmitResultAsync(HttpResponseMessage resp, string method, CancellationToken ct)
+    private static async Task<string?> ReadSubmitResultAsync(HttpResponseMessage resp, string requestId, CancellationToken ct)
     {
         resp.EnsureSuccessStatusCode();
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        using var doc = await JsonDocument.ParseAsync(stream, new JsonDocumentOptions { AllowDuplicateProperties = false }, ct);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+            !doc.RootElement.TryGetProperty("id", out var id) ||
+            id.ValueKind != JsonValueKind.String || !id.ValueEquals(requestId))
+            throw new InvalidOperationException("RPC submitblock response missing or mismatched request ID");
         if (doc.RootElement.TryGetProperty("error", out var err) && err.ValueKind != JsonValueKind.Null)
         {
             var msg = err.TryGetProperty("message", out var m) ? m.GetString() : err.ToString();
@@ -113,7 +118,10 @@ public sealed class BitcoinRpcClient : IDisposable
         if (result.ValueKind != JsonValueKind.String)
             throw new InvalidOperationException(
                 $"RPC submitblock returned unexpected result type: {result.ValueKind}");
-        return result.GetString();
+        var reason = result.GetString();
+        if (string.IsNullOrWhiteSpace(reason))
+            throw new InvalidOperationException("RPC submitblock returned a blank result");
+        return reason;
     }
 
     private async Task<T> CallWithRetryAsync<T>(
@@ -317,14 +325,17 @@ internal sealed class SubmitBlockRpcContent : HttpContent
     private readonly string? _blockHex;
     private readonly ReadOnlyMemory<byte> _blockBytes;
     private readonly int _encodedLength;
+    public string RequestId { get; }
 
     private SubmitBlockRpcContent(
-        byte[] prefix,
+        long id,
         string? blockHex,
         ReadOnlyMemory<byte> blockBytes,
         int encodedLength)
     {
-        _prefix = prefix;
+        RequestId = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _prefix = Encoding.UTF8.GetBytes(
+            $"{{\"jsonrpc\":\"1.0\",\"id\":\"{RequestId}\",\"method\":\"submitblock\",\"params\":[\"");
         _blockHex = blockHex;
         _blockBytes = blockBytes;
         _encodedLength = encodedLength;
@@ -348,10 +359,7 @@ internal sealed class SubmitBlockRpcContent : HttpContent
                 throw new ArgumentException("block hex contains a non-hex character", nameof(blockHex));
         }
 
-        var idText = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var prefix = Encoding.UTF8.GetBytes(
-            $"{{\"jsonrpc\":\"1.0\",\"id\":\"{idText}\",\"method\":\"submitblock\",\"params\":[\"");
-        return new SubmitBlockRpcContent(prefix, blockHex, default, blockHex.Length);
+        return new SubmitBlockRpcContent(id, blockHex, default, blockHex.Length);
     }
 
     public static SubmitBlockRpcContent Create(long id, ReadOnlyMemory<byte> blockBytes)
@@ -359,11 +367,8 @@ internal sealed class SubmitBlockRpcContent : HttpContent
         if (blockBytes.Length < 81)
             throw new ArgumentException("serialized block is too short", nameof(blockBytes));
 
-        var idText = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var prefix = Encoding.UTF8.GetBytes(
-            $"{{\"jsonrpc\":\"1.0\",\"id\":\"{idText}\",\"method\":\"submitblock\",\"params\":[\"");
         return new SubmitBlockRpcContent(
-            prefix, null, blockBytes, checked(blockBytes.Length * 2));
+            id, null, blockBytes, checked(blockBytes.Length * 2));
     }
 
     protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
