@@ -61,7 +61,7 @@ public sealed class TemplateEngine
     private GbtScalarIdentity? _lastAppliedGbtScalarIdentity;
     private long _appliedGbtGeneration;
     private long _rpcDeadlineMs = long.MaxValue;
-    private long _fastDeadlineMs = long.MaxValue;
+    private int _chainTipMismatch;
     private string? _expiredFastAnchor;
     private long _jobEpoch;
     private readonly object _networkHashrateLock = new();
@@ -119,8 +119,9 @@ public sealed class TemplateEngine
 
     // A held longpoll is normal. Only a verified tip or an applied template renews
     // the lease. In-flight RPCs, failures and P2P announcements cannot extend it.
-    public bool MiningSuspended => Environment.TickCount64 >=
-        Math.Min(Volatile.Read(ref _rpcDeadlineMs), Volatile.Read(ref _fastDeadlineMs));
+    public bool MiningSuspended => RpcWorkExpired || Volatile.Read(ref _chainTipMismatch) != 0;
+
+    internal bool RpcWorkExpired => Environment.TickCount64 >= Volatile.Read(ref _rpcDeadlineMs);
 
     public bool TryUseActiveMiningJob(Action<JobTemplate> action)
     {
@@ -154,6 +155,7 @@ public sealed class TemplateEngine
             return new JobLookupResult(JobLookupStatus.Expired, null);
         lock (_jobLock)
         {
+            var now = DateTimeOffset.UtcNow;
             JobRegistration? registration = null;
             for (var i = 0; i < _jobs.Count; i++)
             {
@@ -165,14 +167,10 @@ public sealed class TemplateEngine
             }
             if (registration != null)
             {
-                return new JobLookupResult(
-                    registration.RetiredByEpoch.HasValue
-                        ? JobLookupStatus.RetiredWithinGrace
-                        : JobLookupStatus.Available,
-                    registration.Job);
+                return LookupRetainedJob(registration.Job, registration.RetiredByEpoch.HasValue,
+                    registration.FastBlockCandidateUntil, registration.FastShareGraceUntil, now);
             }
 
-            var now = DateTimeOffset.UtcNow;
             if (_expiredJobIds.TryGetValue(jobId, out var tombstoneUntil))
             {
                 if (tombstoneUntil > now)
@@ -195,11 +193,8 @@ public sealed class TemplateEngine
         foreach (var entry in snapshot.Jobs)
         {
             if (entry.JobKey == jobKey)
-                return new JobLookupResult(
-                    entry.Retired
-                        ? JobLookupStatus.RetiredWithinGrace
-                        : JobLookupStatus.Available,
-                    entry.Job);
+                return LookupRetainedJob(entry.Job, entry.Retired, entry.BlockCandidateUntil,
+                    entry.ShareGraceUntil, entry.BlockCandidateUntil.HasValue ? DateTimeOffset.UtcNow : default);
         }
 
         var now = DateTimeOffset.UtcNow;
@@ -210,6 +205,19 @@ public sealed class TemplateEngine
         }
 
         return new JobLookupResult(JobLookupStatus.Unknown, null);
+    }
+
+    private static JobLookupResult LookupRetainedJob(JobTemplate job, bool retired,
+        DateTimeOffset? blockCandidateUntil, DateTimeOffset? shareGraceUntil, DateTimeOffset now)
+    {
+        if (blockCandidateUntil.HasValue)
+        {
+            if (now >= blockCandidateUntil.Value)
+                return new JobLookupResult(JobLookupStatus.Expired, null);
+            if (now >= shareGraceUntil.GetValueOrDefault())
+                return new JobLookupResult(JobLookupStatus.BlockOnly, job);
+        }
+        return new JobLookupResult(retired ? JobLookupStatus.RetiredWithinGrace : JobLookupStatus.Available, job);
     }
 
     /// <summary>
@@ -267,7 +275,7 @@ public sealed class TemplateEngine
         await RefreshDirectAsync(TemplateSource.Startup, ct);
         _ = Task.Run(() => LongpollLoop(ct), ct);
         _ = Task.Run(() => StartupCatchupAsync(ct), ct);
-        _ = Task.Run(() => MonitorTemplateAsync(ct), ct);
+        _ = Task.Run(() => MonitorCoreTipAsync(ct), ct);
         if (_cfg.Bitcoind.ZmqBlockUrls.Count > 0)
             _ = Task.Run(() => ZmqLoop(ct), ct);
     }
@@ -485,60 +493,62 @@ public sealed class TemplateEngine
         }
     }
 
-    private async Task MonitorTemplateAsync(CancellationToken ct)
+    private async Task MonitorCoreTipAsync(CancellationToken ct)
     {
         var intervalMs = Math.Min(10_000, _cfg.Runtime.RpcOutageGraceSecs * 1000 / 3);
-        var nextCheck = Environment.TickCount64 + intervalMs;
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(Math.Min(intervalMs, 500)));
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(intervalMs));
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                var now = Environment.TickCount64;
-                if (now < nextCheck && now < Volatile.Read(ref _fastDeadlineMs))
-                    continue;
-                nextCheck = now + intervalMs;
                 var generation = GetAppliedGbtGeneration();
+                var requestTemplate = false;
                 try
                 {
-                    if (!MiningSuspended && _metrics.LastRefreshOk)
-                    {
-                        // A healthy longpoll may not complete for over a minute. Probe the
-                        // small tip hash instead of repeatedly downloading the full mempool.
-                        using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        probe.CancelAfter(intervalMs);
-                        var tip = await _rpc.CallAsync<string>("getbestblockhash", Array.Empty<object>(), probe.Token)
-                            .ConfigureAwait(false);
-                        if (!IsHash256Hex(tip))
-                            throw new InvalidOperationException("invalid Core tip hash");
+                    // A held longpoll can outlast the RPC grace period. A matching
+                    // parent renews that lease while template events drive GBT refresh.
+                    using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    probe.CancelAfter(intervalMs);
+                    var tip = await _rpc.CallAsync<string>("getbestblockhash", Array.Empty<object>(), probe.Token)
+                        .ConfigureAwait(false);
+                    if (!IsHash256Hex(tip))
+                        throw new InvalidOperationException("invalid Core tip hash");
 
-                        // Do not invalidate a generation between its final check and publication.
-                        await _refreshSem.WaitAsync(ct).ConfigureAwait(false);
-                        try
+                    // Do not invalidate a generation between its final check and publication.
+                    await _refreshSem.WaitAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        lock (_jobLock)
                         {
-                            lock (_jobLock)
+                            if (_appliedGbtGeneration == generation)
                             {
-                                if (_appliedGbtGeneration != generation)
-                                    continue;
-                                var matchesAuthority = string.Equals(tip, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase);
-                                if (!MiningSuspended && _metrics.LastRefreshOk && matchesAuthority)
-                                {
+                                var matches = string.Equals(tip, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(tip, _active.PrevhashBe, StringComparison.OrdinalIgnoreCase);
+                                var expired = RpcWorkExpired;
+                                if (!expired)
                                     RenewRpcDeadline();
-                                    continue;
-                                }
-                                if (!matchesAuthority && !string.Equals(tip, _active.PrevhashBe, StringComparison.OrdinalIgnoreCase))
+                                requestTemplate = expired;
+                                if (matches)
                                 {
-                                    // A known wrong parent gets no outage grace. Expiry forces even
-                                    // an identical late GBT through height/hash verification and clean recovery.
-                                    Volatile.Write(ref _rpcDeadlineMs, long.MinValue);
-                                    _appliedGbtGeneration++;
+                                    if (!_metrics.LastRefreshOk)
+                                        requestTemplate = true;
                                 }
-                                _metrics.LastRefreshOk = false;
+                                else
+                                {
+                                    Volatile.Write(ref _chainTipMismatch, 1);
+                                    if (_metrics.LastRefreshOk)
+                                    {
+                                        _metrics.LastRefreshOk = false;
+                                        _appliedGbtGeneration++;
+                                    }
+                                }
                             }
                         }
-                        finally { _refreshSem.Release(); }
                     }
-                    await RefreshDirectAsync(TemplateSource.LongpollFallback, ct).ConfigureAwait(false);
+                    finally { _refreshSem.Release(); }
+
+                    if (requestTemplate)
+                        await RefreshAfterTipProbeAsync(ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
                 catch (Exception ex)
@@ -549,6 +559,22 @@ public sealed class TemplateEngine
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    private async Task RefreshAfterTipProbeAsync(CancellationToken ct)
+    {
+        try
+        {
+            await RefreshDirectAsync(TemplateSource.LongpollFallback, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            SoloLog.Warn("template refresh after Core tip probe failed", ("error", ex.Message));
+        }
     }
 
     private void ZmqLoop(CancellationToken ct)
@@ -797,17 +823,25 @@ public sealed class TemplateEngine
             // A lower tip may be a real rollback, a stale response or a still-unconfirmed
             // P2P parent. Verify ambiguous changes against one Core chain snapshot.
             bool verifyTip;
+            bool recovering;
             long observedEpoch, observedGeneration;
             lock (_jobLock)
             {
                 observedEpoch = _active.Epoch;
                 observedGeneration = _appliedGbtGeneration;
+                if (_authoritative.Ready && !_metrics.LastRefreshOk &&
+                    requestGeneration != observedGeneration)
+                {
+                    SoloLog.Debug("skip_job", ("reason", "pre-outage_gbt_response"),
+                        ("source", SoloLog.SourceName(source)));
+                    return;
+                }
+
                 var fast = _active.Source == TemplateSource.P2pFast;
-                var recovering = _authoritative.Ready && (MiningSuspended ||
-                    (!_metrics.LastRefreshOk && requestGeneration != observedGeneration));
+                recovering = _authoritative.Ready && (MiningSuspended || !_metrics.LastRefreshOk);
                 var sameAuthority = _authoritative.Height == gbtHeight &&
                     string.Equals(_authoritative.PrevhashBe, gbtPrev, StringComparison.OrdinalIgnoreCase);
-                if (!recovering && !fast && IsExactAppliedGbtResponse(
+                if (source != TemplateSource.Longpoll && !recovering && !fast && IsExactAppliedGbtResponse(
                         gbt, _lastAppliedGbtLongpollId, _lastAppliedGbtScalarIdentity))
                 {
                     MarkRefreshOk();
@@ -836,30 +870,19 @@ public sealed class TemplateEngine
                 }
 
                 var tipRelation = ClassifyGbtTip(_active, gbtPrev, gbtHeight);
-                if (fast && sameAuthority && !MiningSuspended)
+                if (fast && sameAuthority && !MiningSuspended && _metrics.LastRefreshOk)
                 {
-                    // Leave the fast deadline untouched, even if Core returns this
-                    // same template repeatedly. Follow its current longpoll cursor.
+                    // Leave the active fast job in place while Core still reports
+                    // the same authoritative template. Follow its longpoll cursor.
                     _longpollId = gbt.LongPollId;
                     return;
                 }
-                verifyTip = recovering || tipRelation is GbtTipRelation.Behind or GbtTipRelation.Reorg ||
+                verifyTip = source == TemplateSource.Longpoll || recovering ||
+                    tipRelation is GbtTipRelation.Behind or GbtTipRelation.Reorg ||
                     (_authoritative.Ready && !sameAuthority && requestGeneration != _appliedGbtGeneration);
-                if (verifyTip)
-                    _metrics.LastRefreshOk = false;
             }
             if (verifyTip)
-            {
-                using var check = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                check.CancelAfter(TimeSpan.FromSeconds(5));
-                var info = await _rpc.CallAsync<JsonElement>("getblockchaininfo", Array.Empty<object>(), check.Token)
-                    .ConfigureAwait(false);
-                if (gbtHeight == 0 || info.GetProperty("blocks").GetUInt32() != gbtHeight - 1 ||
-                    !string.Equals(info.GetProperty("bestblockhash").GetString(), gbtPrev, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException($"superseded GBT does not match Core tip at height {gbtHeight}");
-                }
-            }
+                await VerifyGbtTipAsync(gbtHeight, gbtPrev, ct).ConfigureAwait(false);
 
             // A revision miss hashes txids once. A matching key skips full job construction.
             var keyParts = _builder.ComputeTemplateKeyParts(gbt);
@@ -870,7 +893,8 @@ public sealed class TemplateEngine
                 // Keep that generation invalidated until a fresh request succeeds.
                 if (_appliedGbtGeneration != observedGeneration)
                     return;
-                if (!MiningSuspended && string.Equals(_lastTemplateKey, keyParts.Key, StringComparison.Ordinal))
+                if (!recovering && !MiningSuspended &&
+                    string.Equals(_lastTemplateKey, keyParts.Key, StringComparison.Ordinal))
                 {
                     if (!string.IsNullOrEmpty(gbt.LongPollId))
                         _longpollId = gbt.LongPollId;
@@ -889,19 +913,28 @@ public sealed class TemplateEngine
 
             // Expensive construction stays outside the P2P publication semaphore.
             await _refreshSem.WaitAsync(ct).ConfigureAwait(false);
+            var suspended = recovering || MiningSuspended;
+            if (suspended && !verifyTip)
+            {
+                // This event can recover expired work even if the deadline passed
+                // while the GBT was being built or waiting to publish.
+                _refreshSem.Release();
+                await VerifyGbtTipAsync(gbtHeight, gbtPrev, ct).ConfigureAwait(false);
+                await _refreshSem.WaitAsync(ct).ConfigureAwait(false);
+            }
             try
             {
                 bool clean;
                 lock (_jobLock)
                 {
-                    if (_appliedGbtGeneration != observedGeneration || (!verifyTip && MiningSuspended))
+                    if (_appliedGbtGeneration != observedGeneration)
                         return;
                     // P2P may have advanced while this candidate was being built.
                     if (_active.Epoch != observedEpoch && _active.Source == TemplateSource.P2pFast &&
                         ClassifyGbtTip(_active, gbtPrev, gbtHeight) == GbtTipRelation.Behind)
                         return;
 
-                    if (!MiningSuspended && string.Equals(_lastTemplateKey, job.TemplateKey, StringComparison.Ordinal))
+                    if (!suspended && string.Equals(_lastTemplateKey, job.TemplateKey, StringComparison.Ordinal))
                     {
                         if (!string.IsNullOrEmpty(gbt.LongPollId))
                             _longpollId = gbt.LongPollId;
@@ -916,7 +949,7 @@ public sealed class TemplateEngine
                     }
 
                     _longpollId = gbt.LongPollId;
-                    clean = MiningSuspended || ShouldCleanGbtUpdate(_active, job);
+                    clean = suspended || ShouldCleanGbtUpdate(_active, job);
                 }
 
                 // Publish first so miners see the job ASAP; network hashrate is dashboard-only.
@@ -956,6 +989,17 @@ public sealed class TemplateEngine
         {
             _gbtBuildSem.Release();
         }
+    }
+
+    private async Task VerifyGbtTipAsync(uint height, string prevhash, CancellationToken ct)
+    {
+        using var check = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        check.CancelAfter(TimeSpan.FromSeconds(5));
+        var info = await _rpc.CallAsync<JsonElement>("getblockchaininfo", Array.Empty<object>(), check.Token)
+            .ConfigureAwait(false);
+        if (height == 0 || info.GetProperty("blocks").GetUInt32() != height - 1 ||
+            !string.Equals(info.GetProperty("bestblockhash").GetString(), prevhash, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"superseded GBT does not match Core tip at height {height}");
     }
 
     private void RecordAppliedGbtRevision(GbtResponse gbt)
@@ -1071,6 +1115,7 @@ public sealed class TemplateEngine
     private void MarkRefreshOk()
     {
         RenewRpcDeadline();
+        Volatile.Write(ref _chainTipMismatch, 0);
         _metrics.LastRefreshOk = true;
         _metrics.LastRefreshMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     }
@@ -1118,9 +1163,12 @@ public sealed class TemplateEngine
         PublishJob(job, cleanJobs: true, authoritative: false);
 
     private void PublishAuthoritativeJob(JobTemplate job, bool cleanJobs) =>
-        PublishJob(job, cleanJobs, authoritative: true);
+        PublishJobCore(job, cleanJobs, authoritative: true, markRefreshOk: true);
 
-    private void PublishJob(JobTemplate job, bool cleanJobs, bool authoritative)
+    private void PublishJob(JobTemplate job, bool cleanJobs, bool authoritative) =>
+        PublishJobCore(job, cleanJobs, authoritative, markRefreshOk: false);
+
+    private void PublishJobCore(JobTemplate job, bool cleanJobs, bool authoritative, bool markRefreshOk)
     {
         JobNotify notify;
         lock (_publicationLock)
@@ -1139,14 +1187,23 @@ public sealed class TemplateEngine
                         _expiredFastAnchor = job.PrevhashBe;
                     else if (_expiredFastAnchor != job.PrevhashBe)
                         _expiredFastAnchor = null;
-                    Volatile.Write(ref _fastDeadlineMs, long.MaxValue);
                     _authoritative = AuthoritativeJobSnapshot.FromJob(job);
-                }
-                else if (_active.Source != TemplateSource.P2pFast)
-                {
-                    // Chained speculative announcements share one confirmation deadline.
-                    Volatile.Write(ref _fastDeadlineMs,
-                        Environment.TickCount64 + _cfg.Runtime.P2pFastTimeoutSecs * 1000L);
+                    if (_active.Source == TemplateSource.P2pFast)
+                    {
+                        var now = DateTimeOffset.UtcNow;
+                        var candidateUntil = now.AddSeconds(_cfg.Runtime.RetiredJobMaxAgeSecs);
+                        var shareGraceUntil = now.AddMilliseconds(_cfg.Stratum.LateShareGraceMs);
+                        foreach (var entry in _jobs)
+                        {
+                            if (entry.Job.Source == TemplateSource.P2pFast && !entry.FastBlockCandidateUntil.HasValue)
+                            {
+                                entry.RetiredByEpoch ??= epoch;
+                                entry.RetiredAt ??= now;
+                                entry.FastBlockCandidateUntil = candidateUntil;
+                                entry.FastShareGraceUntil = shareGraceUntil;
+                            }
+                        }
+                    }
                 }
                 _active = job;
                 _lastTemplateKey = job.TemplateKey;
@@ -1172,7 +1229,7 @@ public sealed class TemplateEngine
                 // Publishing a job changes the lookup even when reclaim itself is a no-op:
                 // the new key and any clean-retired flags must become visible atomically.
                 PublishJobLookupSnapshotLocked();
-                if (authoritative)
+                if (authoritative && markRefreshOk)
                     MarkRefreshOk();
             }
 
@@ -1240,6 +1297,8 @@ public sealed class TemplateEngine
                 now - entry.BroadcastCompletedAt.Value >= grace;
             var hardAgeExceeded = entry.RetiredAt.HasValue && now - entry.RetiredAt.Value >= maxAge;
             var overMemoryBound = retiredCount > _cfg.Runtime.MaxRetiredJobs;
+            if (entry.FastBlockCandidateUntil > now && !overMemoryBound)
+                continue;
             if (!barrierAndGraceComplete && !hardAgeExceeded && !overMemoryBound)
                 continue;
 
@@ -1259,7 +1318,8 @@ public sealed class TemplateEngine
         foreach (var pair in _jobsByKey)
         {
             jobs[index++] = new JobLookupSnapshotEntry(
-                pair.Key, pair.Value.Job, pair.Value.RetiredByEpoch.HasValue);
+                pair.Key, pair.Value.Job, pair.Value.RetiredByEpoch.HasValue,
+                pair.Value.FastBlockCandidateUntil, pair.Value.FastShareGraceUntil);
         }
 
         var expired = new ExpiredJobLookupEntry[_expiredJobKeys.Count];
@@ -1507,7 +1567,9 @@ internal sealed class JobLookupSnapshot
 internal readonly record struct JobLookupSnapshotEntry(
     ulong JobKey,
     JobTemplate Job,
-    bool Retired);
+    bool Retired,
+    DateTimeOffset? BlockCandidateUntil,
+    DateTimeOffset? ShareGraceUntil);
 
 internal readonly record struct ExpiredJobLookupEntry(
     ulong JobKey,
@@ -1519,6 +1581,7 @@ public enum JobLookupStatus
 {
     Available,
     RetiredWithinGrace,
+    BlockOnly,
     Expired,
     Unknown
 }
@@ -1529,6 +1592,8 @@ internal sealed class JobRegistration(JobTemplate job)
     public long? RetiredByEpoch { get; set; }
     public DateTimeOffset? RetiredAt { get; set; }
     public DateTimeOffset? BroadcastCompletedAt { get; set; }
+    public DateTimeOffset? FastBlockCandidateUntil { get; set; }
+    public DateTimeOffset? FastShareGraceUntil { get; set; }
 }
 
 internal enum GbtTipRelation

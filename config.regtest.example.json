@@ -42,7 +42,6 @@
   },
   "runtime": {
     "rpc_outage_grace_secs": 30,
-    "p2p_fast_timeout_secs": 10,
     "keep_old_jobs": 3,
     "max_retired_jobs": 8,
     "retired_job_max_age_secs": 15,

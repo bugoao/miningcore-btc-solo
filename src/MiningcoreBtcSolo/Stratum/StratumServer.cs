@@ -129,6 +129,12 @@ public sealed class StratumServer
                 break;
             }
 
+            if (_engine.RpcWorkExpired)
+            {
+                tcp.Close();
+                continue;
+            }
+
             if (_clients.Count >= _cfg.Stratum.MaxConnections)
             {
                 var rejectPeer = FormatPeer(tcp);
@@ -346,6 +352,9 @@ public sealed class StratumServer
         {
             while (await timer.WaitForNextTickAsync(ct))
             {
+                if (_engine.RpcWorkExpired)
+                    DisconnectExpiredRpcClients();
+
                 var now = DateTimeOffset.UtcNow;
                 CleanBroadcastBarrier[] barriers;
                 lock (_cleanBarrierLock)
@@ -401,6 +410,21 @@ public sealed class StratumServer
         {
             // normal shutdown
         }
+    }
+
+    private void DisconnectExpiredRpcClients()
+    {
+        var disconnected = 0;
+        foreach (var (_, client) in _clients)
+        {
+            if (!_engine.RpcWorkExpired)
+                break;
+            if (client.TryDisconnectForRpcExpiry())
+                disconnected++;
+        }
+
+        if (disconnected > 0)
+            SoloLog.Warn("RPC work expired; disconnected miners", ("connections", disconnected));
     }
 
     private async Task HandleClientAsync(ClientSession session, CancellationToken ct)
@@ -1218,6 +1242,15 @@ public sealed class StratumServer
             finally
             {
                 _metrics.RecordShareValidation(Stopwatch.GetTimestamp() - validationStartedTimestamp);
+            }
+            if (validationFailure == ShareValidationFailure.None &&
+                lookup.Status == JobLookupStatus.BlockOnly && result is { IsBlock: false })
+            {
+                LogRejectedShare(session, submit, "stale_job", job, assignment, result);
+                await WriteStratumErrorAsync(session, submit.Id, 21, "Stale job");
+                _metrics.RecordStaleShare();
+                _metrics.RecordShareError();
+                return;
             }
             if (validationFailure == ShareValidationFailure.None &&
                 result is { } validated && (validated.Accepted || validated.IsBlock))
@@ -2217,6 +2250,7 @@ internal sealed class ClientSession : IDisposable
     private readonly WorkAssignmentTracker _workAssignments = new();
     private readonly MerkleRootCache _merkleRootCache = new();
     private int _writerStopping;
+    private int _rpcDisconnectRequested;
     private long _outboundSequence;
     private long _lastQueuedDifficultySequence;
     private long _lastWrittenJobEpoch;
@@ -2350,6 +2384,15 @@ internal sealed class ClientSession : IDisposable
 
     public long LastWrittenJobEpoch => Volatile.Read(ref _lastWrittenJobEpoch);
     public bool WriterUnavailable => Volatile.Read(ref _writerStopping) != 0 || _writerTask.IsCompleted;
+
+    public bool TryDisconnectForRpcExpiry()
+    {
+        if (Interlocked.Exchange(ref _rpcDisconnectRequested, 1) != 0)
+            return false;
+
+        Tcp.Close();
+        return true;
+    }
 
     private long NextOutboundSequence() => Interlocked.Increment(ref _outboundSequence);
 

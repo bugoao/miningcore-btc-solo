@@ -211,8 +211,8 @@ Tags: `latest`, `sha-<short>`, and version tags from `v*` releases.
 | `difficulty.max_step_up` / `max_step_up_burst` | Steady vs flood max × multiplier (2 / 32) |
 | `difficulty.max_step_down` | Max downward × step (default 0.5) |
 | `runtime.keep_old_jobs` | Job cache for late submits |
-| `runtime.rpc_outage_grace_secs` | Maximum time since a verified template or matching Core tip before pausing work, 1–3600 seconds, default 30 |
-| `runtime.p2p_fast_timeout_secs` | Maximum time on speculative work without Core confirmation, 1–300 seconds, default 10 |
+| `runtime.rpc_outage_grace_secs` | Maximum time since a verified template or matching Core tip before pausing work and disconnecting miners, 1–120 seconds, default 30 |
+| `runtime.p2p_fast_timeout_secs` | Legacy configuration field, 1–90 seconds, default 30. It has no effect on job lifetime |
 | `runtime.max_retired_jobs` | Hard memory bound for clean-retired full templates (default 8) |
 | `runtime.retired_job_max_age_secs` | Hard retirement age if delivery/grace tracking cannot complete (default 15) |
 | `runtime.max_retained_transaction_bytes` | Transaction byte budget for retained templates; active job is never reclaimed (default 64 MiB) |
@@ -264,7 +264,7 @@ Block found ──► BlockSubmitQueue ──┬── submitblock ──► bit
 1. **ChainGuard**: `getblockchaininfo.chain` must match `network` (fail closed).
 2. Startup GBT + longpoll for tip / mempool template updates.
 3. **P2P** (optional): maintain one independent connection per peer, advertise `relay=0`, and request both high-bandwidth compact-block v2 and proactive `headers` via `sendheaders`. Announce the current Core-confirmed tip after the handshake and when it changes, and respond to peer `getheaders` requests from a shared tip-header cache. Publish `cmpctblock`/`block` work as soon as the 80-byte header arrives while draining the rest of the frame. `headers` announcements are parsed as soon as their frame arrives. Peers that use `inv` remain supported through `getheaders`; duplicate requests for the same locator are coalesced for five seconds, after which a later inventory can retry. Incoming payload checksums are intentionally skipped for minimum latency; frame length/truncation and P2P-fast header/chain guards remain.
-4. **ZMQ** and **longpoll** both schedule full GBT; first successful apply wins; identical template key → skip (key includes ordered-txid fingerprint).
+4. **ZMQ** and **Longpoll** race to publish the first verified authoritative GBT. A later GBT with the same template key is discarded. The key includes the ordered transaction IDs.
 5. P2P-fast work can be active mining work; a pending VarDiff decision applies to the next public template from P2P-fast, longpoll, or ZMQ without re-pushing the current template.
 6. On `mining.submit`, rebuild coinbase + merkle + header; check share and block targets.
 7. Only network-target candidates enter the submission queue. Concurrent submissions of the same hash share one worker. Two RPC slots handle new blocks and two handle retries and replays. Backoff releases the slot. A miner ACK means Core accepted the block or the gateway has committed a recovery copy. If both paths fail, the miner gets error 20 and the worker keeps retrying transient failures. Watch `ALERT` logs.
@@ -274,11 +274,21 @@ New full jobs verify transaction framing, recompute txids and witness hashes and
 check the BIP141 commitment. Bitcoin Core handles script and UTXO validation.
 Before applying a lower or competing tip, the gateway checks the template's
 height and previous hash against one Core chain snapshot. During a quiet
-longpoll, a small tip probe renews the grace period. Once it expires the gateway
-stops issuing work, returns stale-job code 21 and reports HTTP 503 on
-`/readyz`. A verified full template resumes mining with a clean job. A speculative
-P2P job has its own deadline. Replaying the same unconfirmed branch cannot
-restart that deadline after the gateway falls back to Core.
+longpoll, the monitor uses `getbestblockhash` to renew RPC grace when Core's tip
+matches the latest full template or the active P2P job. The monitor only probes
+the tip. Fast work remains active while the tip is healthy until Longpoll, ZMQ,
+or another authoritative GBT replaces it. Longpoll and ZMQ drive full template
+updates and recovery, with a direct GBT retry on longpoll failure. When the RPC
+deadline expires the gateway stops issuing work, reports HTTP 503 on `/readyz`,
+and closes active Stratum connections and incoming sockets until a verified
+template restores work. Miners with a backup pool can then fail over. Candidates
+already queued for submission continue to be processed.
+During normal operation, an authoritative GBT on the same parent takes over
+with `clean_jobs=false` if the miner already received the P2P clean job.
+After an RPC outage, the first verified authoritative GBT publishes a clean job,
+including when Core returns on the same tip during grace. If grace ran out, miners
+can reconnect, subscribe, and authorize to receive that job. Replaying the same
+unconfirmed branch after returning to a Core template cannot restart fast work.
 
 P2P tip notification runs independently of each peer's receive loop, so a slow
 `getblockheader` RPC cannot delay incoming block headers or heartbeats. Peers
@@ -310,6 +320,24 @@ later announcements of an already active tip do not create another job.
 | RPC / network error or invalid response | Keep the recovery file and retry independently with backoff. |
 
 ## Regtest validation (pre-mainnet)
+
+The sibling `zig-solopool` repository has a two-pool failover regression.
+Build Miningcore into `build` and run the following from the Zig repository
+after building its ReleaseFast executable.
+
+```powershell
+python tests/cross_pool_failover.py --pool zig-out/release-fast/bin/zig-solopool.exe --miningcore ../miningcore-btc-solo/build/MiningcoreBtcSolo.exe --bitcoind 'C:/Program Files/Bitcoin/daemon/bitcoind.exe'
+```
+
+The test uses two independent regtest Core nodes and a four-second RPC grace
+period. Four Stratum clients per direction switch pools on TCP disconnect,
+submit shares to the backup, then reconnect and authorize on the recovered
+primary. Each client checks that its first job back is clean and uses the
+primary's current Core tip. Add `--default-grace` to use the 30-second default
+for both pools and verify that recovery during grace delivers
+a fresh clean job on the existing connections, even on the same Core tip.
+The JSON report records disconnect, backup job, and recovered clean job times
+for every client. Miner firmware controls failover and failback in a deployment.
 
 Prove **share → full block (incl. mempool txs) → submitblock → active chain** before pointing real hashrate at mainnet.
 

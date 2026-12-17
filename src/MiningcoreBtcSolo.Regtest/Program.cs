@@ -4893,7 +4893,18 @@ static async Task RunGbtRestartGenerationInvalidationCheckAsync()
             {
                 var context = await listener.GetContextAsync();
                 using var request = await JsonDocument.ParseAsync(context.Request.InputStream);
-                if (request.RootElement.GetProperty("method").GetString() == "getnetworkhashps")
+                var method = request.RootElement.GetProperty("method").GetString();
+                if (method == "getblockchaininfo")
+                {
+                    await RespondAsync(context, new { blocks = 0, bestblockhash = tip });
+                    continue;
+                }
+                if (method == "getbestblockhash")
+                {
+                    await RespondAsync(context, tip);
+                    continue;
+                }
+                if (method == "getnetworkhashps")
                 {
                     await RespondAsync(context, 0d);
                     continue;
@@ -5822,7 +5833,7 @@ static async Task RunCrossSourceCleanLifecycleCheckAsync()
         if (!ReferenceEquals(merged.Job, zmqFull) || !merged.CleanJobs || merged.Epoch != zmqFull.Epoch)
             throw new InvalidOperationException("P2P-fast clean was lost when ZMQ full GBT superseded it");
         if (engine.FindJob(longpoll.JobId).Status != JobLookupStatus.RetiredWithinGrace ||
-            engine.FindJob(p2pFast.JobId).Status != JobLookupStatus.RetiredWithinGrace)
+            engine.FindJob(p2pFast.JobId).Status != JobLookupStatus.BlockOnly)
             throw new InvalidOperationException("cross-source old jobs were not retained for late shares");
 
         var nextLongpoll = new JobTemplate
@@ -5840,11 +5851,16 @@ static async Task RunCrossSourceCleanLifecycleCheckAsync()
 
         // A newer actually-written epoch satisfies all earlier clean barriers.
         engine.MarkCleanBroadcastComplete(nextNotify.Epoch, DateTimeOffset.UtcNow);
-        foreach (var expiredId in new[] { longpoll.JobId, p2pFast.JobId, zmqFull.JobId })
+        foreach (var expiredId in new[] { longpoll.JobId, zmqFull.JobId })
         {
             if (engine.FindJob(expiredId).Status != JobLookupStatus.Expired)
                 throw new InvalidOperationException($"cross-source retired job was not reclaimed: {expiredId}");
         }
+        if (engine.FindJob(p2pFast.JobId).Status != JobLookupStatus.BlockOnly)
+            throw new InvalidOperationException("clean barrier discarded a retained fast block candidate");
+        engine.ReclaimRetiredJobs(DateTimeOffset.UtcNow.AddSeconds(cfg.Runtime.RetiredJobMaxAgeSecs + 1));
+        if (engine.FindJob(p2pFast.JobId).Status != JobLookupStatus.Expired)
+            throw new InvalidOperationException("retired fast candidate exceeded its retention limit");
         if (engine.FindJob(nextLongpoll.JobId).Status != JobLookupStatus.Available)
             throw new InvalidOperationException("latest longpoll job was reclaimed by an older clean barrier");
     }
@@ -6155,20 +6171,15 @@ static async Task RunOwnedCoreRestartRecoveryAsync(
             TimeSpan.FromSeconds(20));
         Console.WriteLine(
             $"P2P peer reconnected state={p2pPeer.State} connections={p2pPeer.ConnectionCount}");
-        var reconnectJobTask = client.WaitForJobAsync(
-            candidate => candidate.CleanJobs && candidate.JobId != beforeRestart.JobId,
-            TimeSpan.FromSeconds(30));
         var generated = await rpc.CallAsync<JsonElement>(
             "generatetoaddress", new object[] { 1, payout });
         var generatedHash = generated[0].GetString()
             ?? throw new InvalidOperationException("Core restart generated no block hash");
-        var reconnectedJob = await reconnectJobTask;
-        if (!reconnectedJob.PrevHash.Equals(
-                ToStratumNotifyPrevhash(generatedHash), StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException(
-                $"post-restart job prevhash={reconnectedJob.PrevHash}, expected {generatedHash}");
-        }
+        var notifyParent = ToStratumNotifyPrevhash(generatedHash);
+        var reconnectedJob = await client.WaitForJobAsync(
+            candidate => candidate.CleanJobs && candidate.JobId != beforeRestart.JobId &&
+                candidate.PrevHash.Equals(notifyParent, StringComparison.OrdinalIgnoreCase),
+            TimeSpan.FromSeconds(30));
 
         await WaitForHttpStatusAsync(
             $"http://127.0.0.1:{apiPort}/readyz", expectedStatusCode: 200,
@@ -8802,6 +8813,7 @@ sealed class StratumMinerClient : IDisposable
     private readonly Dictionary<int, TaskCompletionSource<JsonElement>> _pending = new();
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
+    private Task? _readTask;
     private readonly Channel<StratumJob> _jobs = Channel.CreateUnbounded<StratumJob>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
     private readonly Channel<double> _difficulties = Channel.CreateUnbounded<double>(
@@ -8816,6 +8828,15 @@ sealed class StratumMinerClient : IDisposable
     public int CleanNotificationCount => Volatile.Read(ref _cleanNotificationCount);
     public int DifficultyNotificationCount => Volatile.Read(ref _difficultyNotificationCount);
 
+    public static string PreviousHash(StratumJob job)
+    {
+        var notify = Hex.Decode(job.PrevHash);
+        var display = new byte[32];
+        for (var i = 0; i < 8; i++)
+            Buffer.BlockCopy(notify, i * 4, display, (7 - i) * 4, 4);
+        return Hex.Encode(display);
+    }
+
     public async Task ConnectAsync(string host, int port)
     {
         _tcp = new TcpClient();
@@ -8825,8 +8846,10 @@ sealed class StratumMinerClient : IDisposable
         _reader = new StreamReader(stream, Encoding.UTF8);
         _writer = new StreamWriter(stream, new UTF8Encoding(false)) { NewLine = "\n", AutoFlush = true };
         _cts = new CancellationTokenSource();
-        _ = Task.Run(() => ReadLoop(_cts.Token));
+        _readTask = Task.Run(() => ReadLoop(_cts.Token));
     }
+
+    public Task WaitForDisconnectAsync(CancellationToken ct) => _readTask!.WaitAsync(ct);
 
     public async Task<(string Extranonce1, int Extranonce2Size)> SubscribeAsync(string ua)
     {
