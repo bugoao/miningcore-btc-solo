@@ -7230,22 +7230,21 @@ static async Task RunRealP2pFastPolicyPathAsync(
         $"real P2P-fast policy header={blockHash} fast_job={fast.JobId} " +
         $"full_job={merged.Job.JobId} merged_clean={merged.CleanJobs}");
 
-    // Advance Core once more, then mine the child directly from the P2P-fast
-    // coinbase-only job before any full GBT can replace it.
-    var generatedParent = await rpc.CallAsync<JsonElement>(
-        "generatetoaddress", new object[] { 1, regtestMiningAddress });
-    var parentHash = generatedParent[0].GetString()
-        ?? throw new InvalidOperationException("P2P-fast mining parent hash missing");
-    var parentHeader = await rpc.CallAsync<JsonElement>(
-        "getblockheader", new object[] { parentHash, true });
-    var parentPrevhash = parentHeader.GetProperty("previousblockhash").GetString()!;
-    var parentHeight = parentHeader.GetProperty("height").GetUInt32();
-    var parentTime = parentHeader.GetProperty("time").GetUInt32();
-    var parentNbits = Convert.ToUInt32(parentHeader.GetProperty("bits").GetString(), 16);
-    var parentVersion = parentHeader.GetProperty("version").GetUInt32();
+    // Announce a real regtest solution before Core sees its block body.
+    var parentWork = merged.Job;
+    var parentPrefix = parentWork.Coinbase1.Concat(Hex.Decode("01020304")).ToArray();
+    var parent = MineBlock(parentWork, parentPrefix, "01020304",
+        Enumerable.Repeat((byte)0xff, 32).ToArray(), maxNonces: 1000)
+        ?? throw new InvalidOperationException("failed to mine the fast-path parent");
+    var parentHash = parent.Hash.ToHex();
+    var parentHeader = Hex.Decode(parent.BlockHex!);
+    var parentHeight = parentWork.Height;
 
     await engine.HandleP2pFastAnnouncementAsync(
-        parentPrevhash, parentHash, parentTime, parentHeight, parentNbits, parentVersion,
+        parentWork.PrevhashBe, parentHash,
+        System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(parentHeader.AsSpan(68)),
+        parentHeight, parentWork.Nbits,
+        System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(parentHeader),
         CancellationToken.None);
     var miningJob = engine.ActiveMiningJob;
     if (miningJob.Source != TemplateSource.P2pFast ||
@@ -7262,6 +7261,18 @@ static async Task RunRealP2pFastPolicyPathAsync(
     var fastNotify = await DispatchOneAsync();
     if (!fastNotify.CleanJobs || !ReferenceEquals(fastNotify.Job, miningJob))
         throw new InvalidOperationException("P2P-fast mining job was not dispatched as clean work");
+
+    await engine.RefreshDirectAsync(TemplateSource.LongpollFallback, CancellationToken.None);
+    if (!ReferenceEquals(engine.ActiveMiningJob, miningJob))
+        throw new InvalidOperationException("lagging real Core GBT replaced the fast mining job");
+    if (await rpc.SubmitBlockAsync(parent.BlockHex!) is { } parentRejection)
+        throw new InvalidOperationException($"regtest parent rejected: {parentRejection}");
+    await engine.RefreshDirectAsync(TemplateSource.ZmqHashblock, CancellationToken.None);
+    var confirmed = await DispatchOneAsync();
+    if (confirmed.CleanJobs || confirmed.Job.PrevhashBe != parentHash ||
+        engine.FindJob(miningJob.JobKey).Status != JobLookupStatus.Available)
+        throw new InvalidOperationException("real Core same-parent GBT did not preserve fast work");
+    Console.WriteLine("PASS real Core old GBT suppressed and same-parent confirmation stayed non-clean");
 
     var extranonce1 = Hex.Decode("01020304");
     const string extranonce2 = "05060708";

@@ -19,7 +19,9 @@ internal static class ChainRecoveryChecks
         await Task.WhenAll(CheckRollbackAsync(), CheckOutageAsync(), CheckFastJobPersistsUntilCoreUpdateAsync(), CheckQuietLongpollAsync(),
             CheckLateTemplateAfterTipChangeAsync(), CheckFastSharesWaitForGbtAsync(),
             CheckRpcExpiryDisconnectsMinersAsync(), CheckDelayedLongpollAfterTipChangeAsync(),
-            CheckRpcExpiryDuringHeldLongpollDisconnectsMinersAsync(), CheckFastSharesAfterSameParentGbtAsync());
+            CheckRpcExpiryDuringHeldLongpollDisconnectsMinersAsync(), CheckFastSharesAfterSameParentGbtAsync(),
+            CheckFastConfirmationDeadlineAsync(), CheckTemplateRaceAsync(TemplateSource.Longpoll),
+            CheckTemplateRaceAsync(TemplateSource.ZmqHashblock));
         Console.WriteLine("PASS verified rollback, old GBT rejection, event-driven recovery and P2P-fast share availability");
     }
 
@@ -459,6 +461,14 @@ internal static class ChainRecoveryChecks
                 node.Engine.FindJob(node.Engine.ActiveMiningJob.JobKey).Status != JobLookupStatus.Available)
                 throw new InvalidOperationException("healthy RPC expired the active fast job before an authoritative template");
 
+            node.FailTipProbes = true;
+            while (node.Metrics.LastRefreshOk)
+                await Task.Delay(10, cts.Token);
+            node.FailTipProbes = false;
+            await node.Engine.RefreshDirectAsync(TemplateSource.LongpollFallback, cts.Token);
+            if (node.Engine.ActiveMiningJob.Source != TemplateSource.P2pFast)
+                throw new InvalidOperationException("old fallback GBT replaced the fast job after a probe failure");
+
             node.Height++;
             node.Parent = fastHash;
             await node.RefreshAsync();
@@ -488,6 +498,45 @@ internal static class ChainRecoveryChecks
             cts.Cancel();
             await server;
         }
+    }
+
+    private static async Task CheckFastConfirmationDeadlineAsync()
+    {
+        await using var node = new TestNode(grace: 1, fast: true);
+        var engine = node.Engine;
+        await node.RefreshAsync();
+        await AssertNotifyAsync(engine, 102, node.Parent);
+        var fastHash = new string('1', 64);
+        await engine.HandleP2pFastAnnouncementAsync(node.Parent, fastHash, node.Now, node.Height,
+            0x207fffff, 0x20000000, CancellationToken.None);
+        await AssertNotifyAsync(engine, 103, fastHash);
+        await Task.Delay(1200);
+        await node.RefreshAsync();
+        if (!engine.MiningSuspended || engine.RpcWorkExpired || engine.ActiveMiningJob.PrevhashBe != fastHash)
+            throw new InvalidOperationException("old Core tip renewed unconfirmed fast work");
+        node.InvalidTip = fastHash;
+        await node.RefreshAsync();
+        await AssertNotifyAsync(engine, 102, node.Parent);
+        if (engine.MiningSuspended)
+            throw new InvalidOperationException("Core rejection of the fast parent did not restore work");
+    }
+
+    private static async Task CheckTemplateRaceAsync(TemplateSource winner)
+    {
+        await using var node = new TestNode();
+        var engine = node.Engine;
+        await node.RefreshAsync();
+        await AssertNotifyAsync(engine, 102, node.Parent);
+        node.Height++;
+        node.Parent = new string('b', 64);
+        await engine.RefreshDirectAsync(winner, CancellationToken.None);
+        await AssertNotifyAsync(engine, 103, node.Parent);
+        var published = engine.ActiveMiningJob;
+        var loser = winner == TemplateSource.Longpoll ? TemplateSource.ZmqHashblock : TemplateSource.Longpoll;
+        await engine.RefreshDirectAsync(loser, CancellationToken.None);
+        if (!ReferenceEquals(published, engine.ActiveMiningJob) || published.Source != winner)
+            throw new InvalidOperationException("losing template source replaced the first clean job");
+        Console.WriteLine($"PASS without P2P, {winner} wins the clean job");
     }
 
     private static (string Extranonce2, string Ntime, string Nonce, string Hash) MineFastJobSolution(
@@ -583,6 +632,8 @@ internal static class ChainRecoveryChecks
         public volatile string? ReportedTip;
         public volatile uint Height = 102;
         public volatile bool Offline;
+        public volatile bool FailTipProbes;
+        public volatile string? InvalidTip;
         public volatile int Probes;
         public volatile int DirectGbtRequests;
 
@@ -654,6 +705,7 @@ internal static class ChainRecoveryChecks
                 {
                     "getbestblockhash" => ReportedTip ?? Parent,
                     "getnetworkhashps" => 0,
+                    "getchaintips" => InvalidTip is { } invalid ? new[] { new { hash = invalid, status = "invalid" } } : [],
                     "submitblock" => "prev-blk-not-found",
                     "getblockchaininfo" => new { blocks = Height - 1, bestblockhash = ReportedTip ?? Parent },
                     "getblocktemplate" => new
@@ -664,10 +716,11 @@ internal static class ChainRecoveryChecks
                     },
                     _ => throw new InvalidOperationException($"unexpected RPC {method}")
                 };
-                var error = Offline ? new { code = -1, message = "test outage" } : null;
+                var error = Offline || (method == "getbestblockhash" && FailTipProbes)
+                    ? new { code = -1, message = "test outage" } : null;
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(new
                 {
-                    result = Offline ? null : result, error, id = request.RootElement.GetProperty("id")
+                    result = error == null ? result : null, error, id = request.RootElement.GetProperty("id")
                 });
                 if (heldLongpoll != null)
                 {

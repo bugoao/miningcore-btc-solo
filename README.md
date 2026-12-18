@@ -282,6 +282,13 @@ deadline expires the gateway stops issuing work, reports HTTP 503 on `/readyz`,
 and closes active Stratum connections and incoming sockets until a verified
 template restores work. Miners with a backup pool can then fail over. Candidates
 already queued for submission continue to be processed.
+After P2P publishes clean work, a GBT on the previous Core tip can advance the
+Longpoll cursor while miners wait for confirmation. It cannot replace the fast
+job, even during RPC recovery. The confirmation deadline uses
+`runtime.rpc_outage_grace_secs` from the fast publication. Healthy RPCs on the
+previous tip do not extend it. Expiry pauses mining until Core confirms the fast
+parent, selects a different active tip, or reports the fast parent invalid.
+With P2P disabled, ZMQ and Longpoll race to publish the new tip's clean job.
 During normal operation, an authoritative GBT on the same parent takes over
 with `clean_jobs=false` if the miner already received the P2P clean job. The
 gateway continues to accept ordinary shares and block candidates for the previous

@@ -61,6 +61,8 @@ public sealed class TemplateEngine
     private GbtScalarIdentity? _lastAppliedGbtScalarIdentity;
     private long _appliedGbtGeneration;
     private long _rpcDeadlineMs = long.MaxValue;
+    private long _fastConfirmationDeadlineMs = long.MaxValue;
+    private bool _fastParentConfirmed;
     private int _chainTipMismatch;
     private string? _expiredFastAnchor;
     private long _jobEpoch;
@@ -119,9 +121,10 @@ public sealed class TemplateEngine
 
     // A held longpoll is normal. Only a verified tip or an applied template renews
     // the lease. In-flight RPCs, failures and P2P announcements cannot extend it.
-    public bool MiningSuspended => RpcWorkExpired || Volatile.Read(ref _chainTipMismatch) != 0;
+    public bool MiningSuspended => RpcWorkExpired || FastWorkExpired || Volatile.Read(ref _chainTipMismatch) != 0;
 
     internal bool RpcWorkExpired => Environment.TickCount64 >= Volatile.Read(ref _rpcDeadlineMs);
+    private bool FastWorkExpired => Environment.TickCount64 >= Volatile.Read(ref _fastConfirmationDeadlineMs);
 
     public bool TryUseActiveMiningJob(Action<JobTemplate> action)
     {
@@ -340,7 +343,8 @@ public sealed class TemplateEngine
                 tip = _tip;
                 current = _active;
             }
-            if (MiningSuspended || _expiredFastAnchor == _authoritative.PrevhashBe)
+            if (MiningSuspended || current.Source == TemplateSource.P2pFast ||
+                _expiredFastAnchor == _authoritative.PrevhashBe)
                 return;
             if (tip == null)
             {
@@ -530,12 +534,19 @@ public sealed class TemplateEngine
                         {
                             if (_appliedGbtGeneration == generation)
                             {
-                                var matches = string.Equals(tip, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase) ||
-                                    string.Equals(tip, _active.PrevhashBe, StringComparison.OrdinalIgnoreCase);
+                                var matchesActive = string.Equals(tip, _active.PrevhashBe, StringComparison.OrdinalIgnoreCase);
+                                if (_active.Source == TemplateSource.P2pFast && matchesActive)
+                                {
+                                    _fastParentConfirmed = true;
+                                    if (!FastWorkExpired)
+                                        Volatile.Write(ref _fastConfirmationDeadlineMs, long.MaxValue);
+                                }
+                                var matches = matchesActive || (_active.Source == TemplateSource.P2pFast &&
+                                    !_fastParentConfirmed && string.Equals(tip, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase));
                                 var expired = RpcWorkExpired;
                                 if (!expired)
                                     RenewRpcDeadline();
-                                requestTemplate = expired;
+                                requestTemplate = expired || (FastWorkExpired && matchesActive);
                                 if (matches)
                                 {
                                     if (!_metrics.LastRefreshOk)
@@ -543,6 +554,7 @@ public sealed class TemplateEngine
                                 }
                                 else
                                 {
+                                    requestTemplate |= _active.Source == TemplateSource.P2pFast;
                                     Volatile.Write(ref _chainTipMismatch, 1);
                                     if (_metrics.LastRefreshOk)
                                     {
@@ -878,19 +890,41 @@ public sealed class TemplateEngine
                 }
 
                 var tipRelation = ClassifyGbtTip(_active, gbtPrev, gbtHeight);
-                if (fast && sameAuthority && !MiningSuspended && _metrics.LastRefreshOk)
-                {
-                    // Leave the active fast job in place while Core still reports
-                    // the same authoritative template. Follow its longpoll cursor.
-                    _longpollId = gbt.LongPollId;
-                    return;
-                }
-                verifyTip = source == TemplateSource.Longpoll || recovering ||
+                verifyTip = fast || source == TemplateSource.Longpoll || recovering ||
                     tipRelation is GbtTipRelation.Behind or GbtTipRelation.Reorg ||
                     (_authoritative.Ready && !sameAuthority && requestGeneration != _appliedGbtGeneration);
             }
             if (verifyTip)
                 await VerifyGbtTipAsync(gbtHeight, gbtPrev, ct).ConfigureAwait(false);
+
+            bool canCheckInvalidParent;
+            string fastParent;
+            lock (_jobLock)
+            {
+                fastParent = _active.PrevhashBe;
+                canCheckInvalidParent = _active.Epoch == observedEpoch && IsWaitingOnFastParent(gbtHeight, gbtPrev);
+            }
+            var fastParentInvalid = canCheckInvalidParent &&
+                await IsCoreInvalidTipAsync(fastParent, ct).ConfigureAwait(false);
+            if (fastParentInvalid)
+                await VerifyGbtTipAsync(gbtHeight, gbtPrev, ct).ConfigureAwait(false);
+
+            await _refreshSem.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                lock (_jobLock)
+                {
+                    if (_appliedGbtGeneration != observedGeneration)
+                        return;
+                    if (IsWaitingOnFastParent(gbtHeight, gbtPrev) &&
+                        !(fastParentInvalid && _active.Epoch == observedEpoch))
+                    {
+                        ObserveLaggingCore(gbt.LongPollId, source);
+                        return;
+                    }
+                }
+            }
+            finally { _refreshSem.Release(); }
 
             // A revision miss hashes txids once. A matching key skips full job construction.
             var keyParts = _builder.ComputeTemplateKeyParts(gbt);
@@ -940,7 +974,11 @@ public sealed class TemplateEngine
                     // P2P may have advanced while this candidate was being built.
                     if (_active.Epoch != observedEpoch && _active.Source == TemplateSource.P2pFast &&
                         ClassifyGbtTip(_active, gbtPrev, gbtHeight) == GbtTipRelation.Behind)
+                    {
+                        if (verifyTip && IsWaitingOnFastParent(gbtHeight, gbtPrev))
+                            ObserveLaggingCore(gbt.LongPollId, source);
                         return;
+                    }
 
                     if (!suspended && string.Equals(_lastTemplateKey, job.TemplateKey, StringComparison.Ordinal))
                     {
@@ -957,7 +995,9 @@ public sealed class TemplateEngine
                     }
 
                     _longpollId = gbt.LongPollId;
-                    clean = suspended || ShouldCleanGbtUpdate(_active, job);
+                    var confirmsFast = _active.Source == TemplateSource.P2pFast &&
+                        ClassifyGbtTip(_active, gbtPrev, gbtHeight) == GbtTipRelation.SameTip;
+                    clean = (!confirmsFast && suspended) || ShouldCleanGbtUpdate(_active, job);
                 }
 
                 // Publish first so miners see the job ASAP; network hashrate is dashboard-only.
@@ -1008,6 +1048,42 @@ public sealed class TemplateEngine
         if (height == 0 || info.GetProperty("blocks").GetUInt32() != height - 1 ||
             !string.Equals(info.GetProperty("bestblockhash").GetString(), prevhash, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException($"superseded GBT does not match Core tip at height {height}");
+    }
+
+    // The verified anchor can still be Core's tip while its block body arrives.
+    private bool IsWaitingOnFastParent(uint height, string parent) =>
+        _active.Source == TemplateSource.P2pFast && !_fastParentConfirmed &&
+        height == _authoritative.Height &&
+        string.Equals(parent, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase);
+
+    private void ObserveLaggingCore(string? longpollId, TemplateSource source)
+    {
+        if (!string.IsNullOrEmpty(longpollId))
+            _longpollId = longpollId;
+        MarkRefreshOk();
+        SoloLog.Debug("skip_job", ("reason", "awaiting_fast_parent"), ("source", SoloLog.SourceName(source)));
+    }
+
+    private async Task<bool> IsCoreInvalidTipAsync(string fastParent, CancellationToken ct)
+    {
+        using var check = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        check.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var tips = await _rpc.CallAsync<JsonElement>("getchaintips", Array.Empty<object>(), check.Token)
+                .ConfigureAwait(false);
+            foreach (var tip in tips.EnumerateArray())
+            {
+                if (tip.GetProperty("status").ValueEquals("invalid") &&
+                    string.Equals(tip.GetProperty("hash").GetString(), fastParent, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            SoloLog.Debug("Core fast parent check failed", ("error", ex.Message));
+        }
+        return false;
     }
 
     private void RecordAppliedGbtRevision(GbtResponse gbt)
@@ -1217,6 +1293,10 @@ public sealed class TemplateEngine
                     }
                 }
                 _active = job;
+                _fastParentConfirmed = false;
+                Volatile.Write(ref _fastConfirmationDeadlineMs, authoritative
+                    ? long.MaxValue
+                    : Environment.TickCount64 + _cfg.Runtime.RpcOutageGraceSecs * 1000L);
                 _lastTemplateKey = job.TemplateKey;
                 if (clean)
                 {
