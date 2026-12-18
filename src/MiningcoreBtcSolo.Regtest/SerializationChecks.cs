@@ -23,6 +23,7 @@ internal static class SerializationChecks
               },
               "coinbase": { "address": "{{address}}", "message": "矿工-test", },
               "stratum": { "extranonce2_size": 8, },
+              "runtime": { "p2p_fast_timeout_secs": 0, "rpc_outage_grace_secs": 40 },
               "future_setting": { "ignored": true },
             }
             """;
@@ -33,6 +34,7 @@ internal static class SerializationChecks
             if (cfg.Network != Network.RegTest || cfg.Coinbase.Address != address ||
                 cfg.Coinbase.Message != "矿工-test" || cfg.Stratum.Extranonce2Size != 8 ||
                 cfg.Stratum.Extranonce1Size != 4 || cfg.Bitcoind.RpcUser != "local-user" ||
+                cfg.Runtime.RpcOutageGraceSecs != 40 ||
                 cfg.Bitcoind.ZmqBlockUrls.Single() != "tcp://127.0.0.1:28332")
                 throw new InvalidOperationException("generated configuration metadata changed config semantics");
 

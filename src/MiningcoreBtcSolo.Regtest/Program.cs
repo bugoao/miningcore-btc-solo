@@ -5833,7 +5833,7 @@ static async Task RunCrossSourceCleanLifecycleCheckAsync()
         if (!ReferenceEquals(merged.Job, zmqFull) || !merged.CleanJobs || merged.Epoch != zmqFull.Epoch)
             throw new InvalidOperationException("P2P-fast clean was lost when ZMQ full GBT superseded it");
         if (engine.FindJob(longpoll.JobId).Status != JobLookupStatus.RetiredWithinGrace ||
-            engine.FindJob(p2pFast.JobId).Status != JobLookupStatus.BlockOnly)
+            engine.FindJob(p2pFast.JobId).Status != JobLookupStatus.RetiredWithinGrace)
             throw new InvalidOperationException("cross-source old jobs were not retained for late shares");
 
         var nextLongpoll = new JobTemplate

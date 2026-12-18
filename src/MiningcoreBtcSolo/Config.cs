@@ -103,8 +103,6 @@ public sealed class AppConfig
             throw new InvalidOperationException("stratum.late_share_grace_ms must be 0..30000");
         if (Runtime.RpcOutageGraceSecs is < 1 or > 120)
             throw new InvalidOperationException("runtime.rpc_outage_grace_secs must be 1..120");
-        if (Runtime.P2pFastTimeoutSecs is < 1 or > 90)
-            throw new InvalidOperationException("runtime.p2p_fast_timeout_secs must be 1..90");
         if (Runtime.KeepOldJobs is < 0 or > 64)
             throw new InvalidOperationException("runtime.keep_old_jobs must be 0..64");
         if (Runtime.MaxRetiredJobs is < 1 or > 64)
@@ -231,9 +229,6 @@ public sealed class RuntimeConfig
 {
     /// <summary>Maximum work age without a verified Core tip or usable GBT.</summary>
     [JsonPropertyName("rpc_outage_grace_secs")] public int RpcOutageGraceSecs { get; set; } = 30;
-
-    /// <summary>Legacy compatibility setting. Fast work does not expire on this timer.</summary>
-    [JsonPropertyName("p2p_fast_timeout_secs")] public int P2pFastTimeoutSecs { get; set; } = 30;
 
     /// <summary>
     /// How many previous jobs to retain for late submits (plus current).

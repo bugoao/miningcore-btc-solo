@@ -210,9 +210,8 @@ Tags: `latest`, `sha-<short>`, and version tags from `v*` releases.
 | `difficulty.retarget_smoothing` | New-window EWMA weight; lower values reduce difficulty oscillation (default 0.25) |
 | `difficulty.max_step_up` / `max_step_up_burst` | Steady vs flood max × multiplier (2 / 32) |
 | `difficulty.max_step_down` | Max downward × step (default 0.5) |
-| `runtime.keep_old_jobs` | Job cache for late submits |
+| `runtime.keep_old_jobs` | Number of previous non-retired jobs to keep in addition to the active job (default 3), subject to the transaction byte budget |
 | `runtime.rpc_outage_grace_secs` | Maximum time since a verified template or matching Core tip before pausing work and disconnecting miners, 1–120 seconds, default 30 |
-| `runtime.p2p_fast_timeout_secs` | Legacy configuration field, 1–90 seconds, default 30. It has no effect on job lifetime |
 | `runtime.max_retired_jobs` | Hard memory bound for clean-retired full templates (default 8) |
 | `runtime.retired_job_max_age_secs` | Hard retirement age if delivery/grace tracking cannot complete (default 15) |
 | `runtime.max_retained_transaction_bytes` | Transaction byte budget for retained templates; active job is never reclaimed (default 64 MiB) |
@@ -284,7 +283,12 @@ and closes active Stratum connections and incoming sockets until a verified
 template restores work. Miners with a backup pool can then fail over. Candidates
 already queued for submission continue to be processed.
 During normal operation, an authoritative GBT on the same parent takes over
-with `clean_jobs=false` if the miner already received the P2P clean job.
+with `clean_jobs=false` if the miner already received the P2P clean job. The
+gateway continues to accept ordinary shares and block candidates for the previous
+fast job while it remains in the regular job cache. `stratum.late_share_grace_ms`
+and `runtime.retired_job_max_age_secs` apply after a job is retired by a clean update.
+If a same-parent replacement carries `clean_jobs=true`, late-share grace begins
+when the clean broadcast completes.
 After an RPC outage, the first verified authoritative GBT publishes a clean job,
 including when Core returns on the same tip during grace. If grace ran out, miners
 can reconnect, subscribe, and authorize to receive that job. Replaying the same

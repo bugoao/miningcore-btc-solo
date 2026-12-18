@@ -214,7 +214,7 @@ public sealed class TemplateEngine
         {
             if (now >= blockCandidateUntil.Value)
                 return new JobLookupResult(JobLookupStatus.Expired, null);
-            if (now >= shareGraceUntil.GetValueOrDefault())
+            if (shareGraceUntil.HasValue && now >= shareGraceUntil.Value)
                 return new JobLookupResult(JobLookupStatus.BlockOnly, job);
         }
         return new JobLookupResult(retired ? JobLookupStatus.RetiredWithinGrace : JobLookupStatus.Available, job);
@@ -229,13 +229,21 @@ public sealed class TemplateEngine
     {
         lock (_jobLock)
         {
+            var lookupChanged = false;
             foreach (var entry in _jobs)
             {
                 if (entry.RetiredByEpoch.HasValue && entry.RetiredByEpoch.Value <= epoch &&
                     !entry.BroadcastCompletedAt.HasValue)
+                {
                     entry.BroadcastCompletedAt = completedAt;
+                    if (entry.FastBlockCandidateUntil.HasValue && !entry.FastShareGraceUntil.HasValue)
+                    {
+                        entry.FastShareGraceUntil = completedAt.AddMilliseconds(_cfg.Stratum.LateShareGraceMs);
+                        lookupChanged = true;
+                    }
+                }
             }
-            if (ReclaimJobsLocked(completedAt))
+            if (ReclaimJobsLocked(completedAt) || lookupChanged)
                 PublishJobLookupSnapshotLocked();
         }
     }
@@ -1188,7 +1196,8 @@ public sealed class TemplateEngine
                     else if (_expiredFastAnchor != job.PrevhashBe)
                         _expiredFastAnchor = null;
                     _authoritative = AuthoritativeJobSnapshot.FromJob(job);
-                    if (_active.Source == TemplateSource.P2pFast)
+                    // A non-clean replacement keeps issued fast work valid on the same parent.
+                    if (clean && _active.Source == TemplateSource.P2pFast)
                     {
                         var now = DateTimeOffset.UtcNow;
                         var candidateUntil = now.AddSeconds(_cfg.Runtime.RetiredJobMaxAgeSecs);
@@ -1200,7 +1209,9 @@ public sealed class TemplateEngine
                                 entry.RetiredByEpoch ??= epoch;
                                 entry.RetiredAt ??= now;
                                 entry.FastBlockCandidateUntil = candidateUntil;
-                                entry.FastShareGraceUntil = shareGraceUntil;
+                                // On the same parent, a clean notification starts grace only after delivery.
+                                if (ClassifyGbtTip(entry.Job, job.PrevhashBe, job.Height) != GbtTipRelation.SameTip)
+                                    entry.FastShareGraceUntil = shareGraceUntil;
                             }
                         }
                     }
