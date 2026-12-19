@@ -102,7 +102,7 @@ Copy [`config.example.json`](config.example.json) to `config.json` and edit the 
 
 Replace the RPC credentials and `coinbase.address` before use; those required fields fail startup validation while their `REPLACE_` values remain. The payout address must match `network`. Replace the management UUID placeholder with a valid private UUID; a configured non-UUID fails validation. Remove that setting entirely to leave management disabled.
 
-Set `api.p2p_fast_peer_uuid` to a private UUID and visit `http://127.0.0.1:7152/UUID` to manage peers. The configured `bitcoind.p2p_fast_peer`, manually added peers, and automatically discovered peers run as independent high-bandwidth peers and compete to publish fast jobs. Peer settings, the fixed list, blacklist, and automatic/fixed activity history commit together in `runtime.data_dir/p2p-fast-auto.json`. `runtime.data_dir/p2p-fast-peers.json` remains a JSON-array export mirror; startup repairs it from the authoritative state snapshot. Older files are migrated automatically. Independently learned candidates live in `runtime.data_dir/p2p-fast-addresses.json`; retain `runtime.data_dir` on persistent storage. Use the page's import control to change the fixed list.
+Set `api.p2p_fast_peer_uuid` to a private UUID and visit `http://127.0.0.1:7152/UUID` to manage peers. The configured `bitcoind.p2p_fast_peer`, manually added peers, and automatically discovered peers run as independent high-bandwidth peers and compete to publish fast jobs. Peer settings, fixed peers, blacklist, and automatic/fixed activity history commit together in the atomic `runtime.data_dir/p2p-fast-auto.json` state file. Independently learned candidates live in `runtime.data_dir/p2p-fast-addresses.json`; retain `runtime.data_dir` on persistent storage. Use the page's import control to change the fixed list.
 
 Startup removes fixed peers whose inactivity limit elapsed while the gateway was stopped, before reconnecting them. Saved automatic winners recover directly as fixed peers without waiting for discovery, including when discovery is disabled; a full fixed list defers promotion until a slot becomes available. Peer mutations finish under the same shutdown barrier, and the manager saves final publications and detaches its event subscriptions before returning.
 
@@ -158,7 +158,7 @@ docker compose up -d --build
 
 Default ports: **Stratum `3333`**, **Dashboard `7152`**.
 
-Compose mounts `./config.json` read-only at runtime; the image contains no configuration file or RPC credentials. It uses the Docker-managed `miningcore-btc-solo-data` volume at `/app/data` for submit-failure recovery and `p2p-fast-peers.json`, with ownership initialized for the image's non-root UID 10001. On Linux, compose uses `network_mode: host` so the gateway can reach `bitcoind` on localhost. On Docker Desktop (Windows/macOS), switch to bridge networking and publish ports (see comments in `docker-compose.yml`).
+Compose mounts `./config.json` read-only at runtime; the image contains no configuration file or RPC credentials. It uses the Docker-managed `miningcore-btc-solo-data` volume at `/app/data` for submit-failure recovery and peer state, with ownership initialized for the image's non-root UID 10001. On Linux, compose uses `network_mode: host` so the gateway can reach `bitcoind` on localhost. On Docker Desktop (Windows/macOS), switch to bridge networking and publish ports (see comments in `docker-compose.yml`).
 
 ### 3c. Prebuilt image (GHCR)
 
@@ -284,10 +284,11 @@ template restores work. Miners with a backup pool can then fail over. Candidates
 already queued for submission continue to be processed.
 After P2P publishes clean work, a GBT on the previous Core tip can advance the
 Longpoll cursor while miners wait for confirmation. It cannot replace the fast
-job, even during RPC recovery. The confirmation deadline uses
-`runtime.rpc_outage_grace_secs` from the fast publication. Healthy RPCs on the
-previous tip do not extend it. Expiry pauses mining until Core confirms the fast
-parent, selects a different active tip, or reports the fast parent invalid.
+job while RPC remains healthy. RPC outage grace applies only to RPC failures.
+When that grace expires, miners are disconnected. After RPC recovers, the first
+Core-verified authoritative GBT replaces work with a clean job, including when
+Core still reports the previous tip. Already queued block candidates continue
+through the durable submission retry path.
 With P2P disabled, ZMQ and Longpoll race to publish the new tip's clean job.
 During normal operation, an authoritative GBT on the same parent takes over
 with `clean_jobs=false` if the miner already received the P2P clean job. The
@@ -296,9 +297,10 @@ fast job while it remains in the regular job cache. `stratum.late_share_grace_ms
 and `runtime.retired_job_max_age_secs` apply after a job is retired by a clean update.
 If a same-parent replacement carries `clean_jobs=true`, late-share grace begins
 when the clean broadcast completes.
-After an RPC outage, the first verified authoritative GBT publishes a clean job,
-including when Core returns on the same tip during grace. If grace ran out, miners
-can reconnect, subscribe, and authorize to receive that job. Replaying the same
+If an RPC outage exceeds its grace, the first verified authoritative GBT publishes
+a clean job, including when Core returns on the previous tip. Disconnected miners
+can reconnect, subscribe, and authorize to receive that job. During grace, fast
+work remains active while Core's template catches up. Replaying the same
 unconfirmed branch after returning to a Core template cannot restart fast work.
 
 P2P tip notification runs independently of each peer's receive loop, so a slow
@@ -374,9 +376,9 @@ To execute the 12-mode nonredundant pre-mainnet suite, run
 | `stratum` | Gateway + Stratum V1 with mempool txs |
 | `vardiff` | Offline VarDiff regression checks; no bitcoind required |
 | `encoding` | Offline encoding, independently parsed coinbase/BIP34/witness/extranonce/length bounds, reorg, subsidy-halving, and P2P-fast boundary checks |
-| `p2p-admin` | Offline UUID/session/peer management, independent `getaddr` + `addr/addrv2`, legacy fallback, malformed-frame rejection, cache/DNS bounds, `sendheaders`, shared tip notification, and slow-RPC receive isolation |
+| `p2p-admin` | Offline UUID/session/peer management, independent `getaddr` + `addr/addrv2`, protocol fallback, malformed-frame rejection, cache/DNS bounds, `sendheaders`, shared tip notification, and slow-RPC receive isolation |
 | `shutdown` | Concurrent submission, durable ACK, broadcast during blocked I/O, disk failure and shutdown recovery |
-| `safety` | Generated config/RPC JSON compatibility, generic RPC fallback and errors; public-work capacity, pending-difficulty/source ordering, immutable old-work targets, `vbrequired`, submit temp-file recovery, P2P header read and truncated-frame rejection, ownership, service-failure, readiness, and duplicate-share checks |
+| `safety` | Current config schema and RPC JSON parsing, generic RPC fallback and errors; public-work capacity, pending-difficulty/source ordering, immutable old-work targets, `vbrequired`, submit temp-file recovery, P2P header read and truncated-frame rejection, ownership, service-failure, readiness, and duplicate-share checks |
 | `synthetic-gbt` | Offline 10k/20k transaction GBT JSON parse, fingerprint, Merkle, and job-build stress checks |
 | `large-mempool` | Real bitcoind + 10,001 independent mempool txs + published gateway/Stratum/production submit queue + full active-chain txid confirmation |
 | `stress` | `synthetic-gbt` followed by `large-mempool` |
@@ -481,7 +483,7 @@ when that peer's announcement publishes a new P2P-fast job. Automatic peer
 rotation runs in the background and does not block peer header handling or fast
 job publication.
 
-`/api/stats` exposes SI hashrate as `hashrate_hps` (preferred). `hashrate_th_s` is kept for older clients (`hps / 1e12`).
+`/api/stats` exposes SI hashrate as `hashrate_hps`.
 It also separates job-lifecycle outcomes as `shares_late` (accepted during grace),
 `shares_stale` (known but already reclaimed), and `shares_unknown_job`. Clean fan-out
 health is exposed as `clean_broadcasts` and `clean_broadcast_client_timeouts`.

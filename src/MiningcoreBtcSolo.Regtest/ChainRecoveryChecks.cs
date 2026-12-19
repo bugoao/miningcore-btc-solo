@@ -20,7 +20,9 @@ internal static class ChainRecoveryChecks
             CheckLateTemplateAfterTipChangeAsync(), CheckFastSharesWaitForGbtAsync(),
             CheckRpcExpiryDisconnectsMinersAsync(), CheckDelayedLongpollAfterTipChangeAsync(),
             CheckRpcExpiryDuringHeldLongpollDisconnectsMinersAsync(), CheckFastSharesAfterSameParentGbtAsync(),
-            CheckFastConfirmationDeadlineAsync(), CheckTemplateRaceAsync(TemplateSource.Longpoll),
+            CheckFastJobDoesNotExpireBeforeAuthorityAsync(), CheckFastCandidateRetriesAfterRpcRecoveryAsync(),
+            CheckCoreInvalidFastParentRollsBackAsync(),
+            CheckTemplateRaceAsync(TemplateSource.Longpoll),
             CheckTemplateRaceAsync(TemplateSource.ZmqHashblock));
         Console.WriteLine("PASS verified rollback, old GBT rejection, event-driven recovery and P2P-fast share availability");
     }
@@ -459,8 +461,7 @@ internal static class ChainRecoveryChecks
             await Task.Delay(2200, cts.Token);
             if (node.Engine.ActiveMiningJob.Source != TemplateSource.P2pFast ||
                 node.Engine.FindJob(node.Engine.ActiveMiningJob.JobKey).Status != JobLookupStatus.Available)
-                throw new InvalidOperationException("healthy RPC expired the active fast job before an authoritative template");
-
+                throw new InvalidOperationException("healthy RPC expired fast work before Core published its authoritative template");
             node.FailTipProbes = true;
             while (node.Metrics.LastRefreshOk)
                 await Task.Delay(10, cts.Token);
@@ -480,7 +481,7 @@ internal static class ChainRecoveryChecks
             if (!await miner.SubmitAsync("fast-candidate", fast.JobId, share.Extranonce2, share.Ntime, share.Nonce))
                 throw new InvalidOperationException("ordinary fast-job share was rejected after same-parent GBT");
 
-            // The old special-case retirement gave candidates one second from publication.
+            // Same-parent authoritative work preserves fast-job shares and candidates.
             await Task.Delay(1200, cts.Token);
             if (!await miner.SubmitAsync("fast-candidate", fast.JobId, solution.Extranonce2,
                     solution.Ntime, solution.Nonce))
@@ -500,25 +501,150 @@ internal static class ChainRecoveryChecks
         }
     }
 
-    private static async Task CheckFastConfirmationDeadlineAsync()
+    private static async Task CheckFastJobDoesNotExpireBeforeAuthorityAsync()
     {
-        await using var node = new TestNode(grace: 1, fast: true);
+        await using var node = new TestNode(grace: 1, fast: true, configure: cfg =>
+        {
+            cfg.Difficulty.Min = cfg.Difficulty.Default = cfg.Difficulty.Max = 3e-10;
+            cfg.Stratum.LateShareGraceMs = 0;
+        });
         var engine = node.Engine;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var portReservation = new TcpListener(IPAddress.Loopback, 0);
+        portReservation.Start();
+        var port = ((IPEndPoint)portReservation.LocalEndpoint).Port;
+        portReservation.Stop();
+        var server = node.RunStratumAsync(port, cts.Token);
+        try
+        {
+            await node.Engine.StartAsync(cts.Token);
+            using var miner = new StratumMinerClient();
+            await miner.ConnectAsync("127.0.0.1", port);
+            var (extranonce1, extranonce2Size) = await miner.SubscribeAsync("fast-grace/1.0");
+            await miner.AuthorizeAsync("fast-grace", "x");
+            var difficulty = await miner.WaitForDifficultyAsync(TimeSpan.FromSeconds(2));
+            _ = await miner.WaitForJobAsync(TimeSpan.FromSeconds(2));
+            var fastHash = new string('1', 64);
+            await node.Engine.HandleP2pFastAnnouncementAsync(node.Parent, fastHash, node.Now, node.Height,
+                0x207fffff, 0x20000000, cts.Token);
+            var fast = await miner.WaitForJobAsync(job =>
+                StratumMinerClient.PreviousHash(job) == fastHash, TimeSpan.FromSeconds(2));
+            var fastJob = engine.ActiveMiningJob;
+            var share = MineFastJobSolution(fast, extranonce1, extranonce2Size,
+                BitcoinEncoding.DiffToShareTargetLe(difficulty));
+
+            await Task.Delay(1200, cts.Token);
+            if (engine.MiningSuspended || engine.FindJob(fastJob.JobKey).Status != JobLookupStatus.Available)
+                throw new InvalidOperationException("healthy RPC expired fast work before Core published its authoritative template");
+            if (!await miner.SubmitAsync("fast-grace", fast.JobId, share.Extranonce2, share.Ntime, share.Nonce))
+                throw new InvalidOperationException("ordinary fast share was rejected after the former confirmation deadline");
+
+            node.Offline = true;
+            try { await node.RefreshAsync(); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("test outage")) { }
+            var disconnected = miner.WaitForDisconnectAsync(cts.Token);
+            await disconnected.WaitAsync(TimeSpan.FromSeconds(3));
+            if (!engine.RpcWorkExpired)
+                throw new InvalidOperationException("miner disconnected before the RPC outage grace expired");
+
+            node.Offline = false;
+            await node.RefreshAsync();
+            using var recovered = new StratumMinerClient();
+            await recovered.ConnectAsync("127.0.0.1", port);
+            await recovered.SubscribeAsync("fast-grace-recovered/1.0");
+            await recovered.AuthorizeAsync("fast-grace-recovered", "x");
+            var fresh = await recovered.WaitForJobAsync(TimeSpan.FromSeconds(2));
+            if (!fresh.CleanJobs || StratumMinerClient.PreviousHash(fresh) != node.Parent ||
+                engine.ActiveMiningJob.Source == TemplateSource.P2pFast ||
+                engine.FindJob(fastJob.JobKey).Status != JobLookupStatus.BlockOnly)
+                throw new InvalidOperationException("RPC recovery did not cleanly replace fast work for fresh authorization");
+        }
+        finally
+        {
+            cts.Cancel();
+            await server;
+        }
+    }
+
+    private static async Task CheckFastCandidateRetriesAfterRpcRecoveryAsync()
+    {
+        await using var node = new TestNode(grace: 5, fast: true, configure: cfg =>
+        {
+            cfg.Difficulty.Min = cfg.Difficulty.Default = cfg.Difficulty.Max = 3e-10;
+        });
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var portReservation = new TcpListener(IPAddress.Loopback, 0);
+        portReservation.Start();
+        var port = ((IPEndPoint)portReservation.LocalEndpoint).Port;
+        portReservation.Stop();
+        var server = node.RunStratumAsync(port, cts.Token);
+        try
+        {
+            await node.Engine.StartAsync(cts.Token);
+            using var miner = new StratumMinerClient();
+            await miner.ConnectAsync("127.0.0.1", port);
+            var (extranonce1, extranonce2Size) = await miner.SubscribeAsync("fast-pending/1.0");
+            await miner.AuthorizeAsync("fast-pending", "x");
+            _ = await miner.WaitForDifficultyAsync(TimeSpan.FromSeconds(2));
+            _ = await miner.WaitForJobAsync(TimeSpan.FromSeconds(2));
+            var fastHash = new string('2', 64);
+            await node.Engine.HandleP2pFastAnnouncementAsync(node.Parent, fastHash, node.Now, node.Height,
+                0x207fffff, 0x20000000, cts.Token);
+            var fast = await miner.WaitForJobAsync(job =>
+                StratumMinerClient.PreviousHash(job) == fastHash, TimeSpan.FromSeconds(2));
+            var solution = MineFastJobSolution(fast, extranonce1, extranonce2Size);
+            var pending = Path.Combine(node.SubmitQueue.PendingDir, $"{solution.Hash}.json");
+
+            node.Offline = true;
+            try { await node.RefreshAsync(); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("test outage")) { }
+            if (!await miner.SubmitAsync("fast-pending", fast.JobId, solution.Extranonce2,
+                    solution.Ntime, solution.Nonce))
+                throw new InvalidOperationException("fast block candidate was rejected before durable queue acknowledgement");
+            var pendingDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+            while (!File.Exists(pending) && DateTimeOffset.UtcNow < pendingDeadline)
+                await Task.Delay(20, cts.Token);
+            if (!File.Exists(pending))
+                throw new InvalidOperationException("fast block candidate was not persisted during the RPC outage");
+
+            node.Offline = false;
+            await node.RefreshAsync();
+            if (node.Engine.MiningSuspended || node.Engine.FindJob(fast.JobId).Status != JobLookupStatus.Available ||
+                node.Engine.ActiveMiningJob.Source != TemplateSource.P2pFast)
+                throw new InvalidOperationException("RPC recovery within grace discarded the fast job while Core still had the old tip");
+
+            node.Height++;
+            node.Parent = fastHash;
+            node.AcceptSubmissions = true;
+            await node.RefreshAsync();
+            var acceptedDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
+            while (File.Exists(pending) && DateTimeOffset.UtcNow < acceptedDeadline)
+                await Task.Delay(25, cts.Token);
+            if (File.Exists(pending) || node.Metrics.BlocksAccepted != 1)
+                throw new InvalidOperationException("durable fast candidate was not retried after Core synchronized its parent");
+            Console.WriteLine("PASS fast block candidate persisted across RPC failure and submitted after Core synchronized its parent");
+        }
+        finally
+        {
+            cts.Cancel();
+            await server;
+        }
+    }
+    private static async Task CheckCoreInvalidFastParentRollsBackAsync()
+    {
+        await using var node = new TestNode(fast: true);
         await node.RefreshAsync();
-        await AssertNotifyAsync(engine, 102, node.Parent);
-        var fastHash = new string('1', 64);
-        await engine.HandleP2pFastAnnouncementAsync(node.Parent, fastHash, node.Now, node.Height,
+        await AssertNotifyAsync(node.Engine, node.Height, node.Parent);
+        var fastHash = new string('3', 64);
+        await node.Engine.HandleP2pFastAnnouncementAsync(node.Parent, fastHash, node.Now, node.Height,
             0x207fffff, 0x20000000, CancellationToken.None);
-        await AssertNotifyAsync(engine, 103, fastHash);
-        await Task.Delay(1200);
-        await node.RefreshAsync();
-        if (!engine.MiningSuspended || engine.RpcWorkExpired || engine.ActiveMiningJob.PrevhashBe != fastHash)
-            throw new InvalidOperationException("old Core tip renewed unconfirmed fast work");
+        await AssertNotifyAsync(node.Engine, node.Height + 1, fastHash);
+
         node.InvalidTip = fastHash;
         await node.RefreshAsync();
-        await AssertNotifyAsync(engine, 102, node.Parent);
-        if (engine.MiningSuspended)
-            throw new InvalidOperationException("Core rejection of the fast parent did not restore work");
+        await AssertNotifyAsync(node.Engine, node.Height, node.Parent);
+        if (node.Engine.MiningSuspended || node.Engine.ActiveMiningJob.Source == TemplateSource.P2pFast)
+            throw new InvalidOperationException("Core rejection of the speculative fast parent did not restore authoritative work");
     }
 
     private static async Task CheckTemplateRaceAsync(TemplateSource winner)
@@ -632,6 +758,7 @@ internal static class ChainRecoveryChecks
         public volatile string? ReportedTip;
         public volatile uint Height = 102;
         public volatile bool Offline;
+        public volatile bool AcceptSubmissions;
         public volatile bool FailTipProbes;
         public volatile string? InvalidTip;
         public volatile int Probes;
@@ -701,12 +828,12 @@ internal static class ChainRecoveryChecks
                     continue; // a quiet longpoll stays open until cancellation
                 if (method == "getblocktemplate" && !longpoll)
                     DirectGbtRequests++;
-                object result = method switch
+                object? result = method switch
                 {
                     "getbestblockhash" => ReportedTip ?? Parent,
                     "getnetworkhashps" => 0,
                     "getchaintips" => InvalidTip is { } invalid ? new[] { new { hash = invalid, status = "invalid" } } : [],
-                    "submitblock" => "prev-blk-not-found",
+                    "submitblock" => SubmitBlockResult(request.RootElement),
                     "getblockchaininfo" => new { blocks = Height - 1, bestblockhash = ReportedTip ?? Parent },
                     "getblocktemplate" => new
                     {
@@ -736,6 +863,21 @@ internal static class ChainRecoveryChecks
                 await context.Response.OutputStream.WriteAsync(bytes);
                 context.Response.Close();
             }
+        }
+
+        private object? SubmitBlockResult(JsonElement request)
+        {
+            if (!AcceptSubmissions)
+                return "prev-blk-not-found";
+
+            var block = request.GetProperty("params")[0].GetString();
+            if (block == null)
+                return "prev-blk-not-found";
+            var bytes = Hex.Decode(block);
+            var parent = Hex.Encode(Hex.ReverseCopy(bytes.AsSpan(4, 32)));
+            return string.Equals(Parent, parent, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : "prev-blk-not-found";
         }
 
         public async ValueTask DisposeAsync()

@@ -727,13 +727,13 @@ static async Task RunP2pPeerManagementApiChecksAsync()
                 throw new InvalidOperationException("automatic peer pool defaults or non-mainnet status were not exposed correctly");
         }
 
-        using (var legacySettings = await client.PutAsync("/api/p2p-fast/auto",
+        using (var partialSettings = await client.PutAsync("/api/p2p-fast/auto",
                    new StringContent("""{"enabled":false,"targetPeers":12,"inactiveHours":6,"enableIpv6":true}""",
                        Encoding.UTF8, "application/json")))
         {
-            var status = await legacySettings.Content.ReadFromJsonAsync<P2pFastAutoStatus>();
-            if (legacySettings.StatusCode != HttpStatusCode.OK || status?.Settings.FixedInactiveHours != 24)
-                throw new InvalidOperationException("legacy settings payload did not retain the fixed-peer timeout default");
+            var status = await partialSettings.Content.ReadFromJsonAsync<P2pFastAutoStatus>();
+            if (partialSettings.StatusCode != HttpStatusCode.OK || status?.Settings.FixedInactiveHours != 24)
+                throw new InvalidOperationException("partial settings update did not retain the current fixed-peer timeout");
         }
 
         using (var saveAutoSettings = await client.PutAsync("/api/p2p-fast/auto",
@@ -766,10 +766,10 @@ static async Task RunP2pPeerManagementApiChecksAsync()
             new StringContent("""{"peer":"127.0.0.1:1"}""", Encoding.UTF8, "application/json"));
         if (add.StatusCode != System.Net.HttpStatusCode.OK)
             throw new InvalidOperationException($"P2P peer add failed: {await add.Content.ReadAsStringAsync()}");
-        var peerFile = Path.Combine(root, "p2p-fast-peers.json");
-        var stored = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(peerFile));
-        if (stored?.Length != 1 || stored[0] != "127.0.0.1:1")
-            throw new InvalidOperationException("P2P peer add was not persisted");
+        var stateFile = Path.Combine(root, "p2p-fast-auto.json");
+        var state = JsonSerializer.Deserialize<PersistedAutoPeerState>(await File.ReadAllTextAsync(stateFile), AppConfig.JsonOptions());
+        if (state?.FixedPeers?.Length != 1 || state.FixedPeers[0] != "127.0.0.1:1")
+            throw new InvalidOperationException("P2P peer add was not persisted in the current state snapshot");
 
         P2pFastPeerSnapshot? failedPeer = null;
         var failureDeadline = DateTime.UtcNow.AddSeconds(5);
@@ -817,9 +817,9 @@ static async Task RunP2pPeerManagementApiChecksAsync()
             new StringContent("""["missing-port"]""", Encoding.UTF8, "application/json"));
         if (invalidImport.StatusCode != System.Net.HttpStatusCode.BadRequest)
             throw new InvalidOperationException("Invalid peer import was not rejected");
-        stored = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(peerFile));
-        if (stored?.Length != 1 || stored[0] != "127.0.0.1:1")
-            throw new InvalidOperationException("Failed peer import changed the persisted list");
+        state = JsonSerializer.Deserialize<PersistedAutoPeerState>(await File.ReadAllTextAsync(stateFile), AppConfig.JsonOptions());
+        if (state?.FixedPeers?.Length != 1 || state.FixedPeers[0] != "127.0.0.1:1")
+            throw new InvalidOperationException("Failed peer import changed the persisted state");
 
         stickyListener = new TcpListener(IPAddress.Loopback, 0);
         stickyListener.Start();
@@ -862,9 +862,9 @@ static async Task RunP2pPeerManagementApiChecksAsync()
                 snapshot.Any(peer => peer.Peer == "127.0.0.1:1"))
                 throw new InvalidOperationException("peer import replaced a connected peer or restored a blacklisted peer");
         }
-        stored = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(peerFile));
-        if (stored == null || !stored.Contains(stickyPeer, StringComparer.OrdinalIgnoreCase) ||
-            stored.Contains("127.0.0.1:1", StringComparer.OrdinalIgnoreCase))
+        state = JsonSerializer.Deserialize<PersistedAutoPeerState>(await File.ReadAllTextAsync(stateFile), AppConfig.JsonOptions());
+        if (state?.FixedPeers == null || !state.FixedPeers.Contains(stickyPeer, StringComparer.OrdinalIgnoreCase) ||
+            state.FixedPeers.Contains("127.0.0.1:1", StringComparer.OrdinalIgnoreCase))
             throw new InvalidOperationException("peer import persistence did not preserve connected/skip blacklisted peers");
 
         using var delete = await client.DeleteAsync("/api/p2p-fast/peers?peer=127.0.0.1%3A2");
@@ -924,15 +924,14 @@ static async Task RunP2pPeerManagementApiChecksAsync()
         var runtimeOnlyRoot = Path.Combine(Path.GetTempPath(), "solo-p2p-runtime-only-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(runtimeOnlyRoot);
         await File.WriteAllTextAsync(
-            Path.Combine(runtimeOnlyRoot, "p2p-fast-peers.json"),
-            JsonSerializer.Serialize(new[] { "127.0.0.1:9" }));
-        await File.WriteAllTextAsync(
             Path.Combine(runtimeOnlyRoot, "p2p-fast-auto.json"),
             JsonSerializer.Serialize(new
             {
                 settings = new { enabled = false, targetPeers = 30, inactiveHours = 24 },
-                cooldowns = new[] { new { peer = "127.0.0.1:9", retryAfterUtc = "2000-01-01T00:00:00Z" } },
-                peerHistory = Array.Empty<object>()
+                fixedPeers = new[] { "127.0.0.1:9" },
+                blacklistedPeers = new[] { "127.0.0.1:8" },
+                peerHistory = Array.Empty<object>(),
+                fixedPeerHistory = new[] { new { peer = "127.0.0.1:9", fastBlockCount = 0, lastFastBlockMs = 0, fixedSinceMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() } }
             }, AppConfig.JsonOptions()));
         var runtimeOnlyCfg = new AppConfig
         {
@@ -957,13 +956,14 @@ static async Task RunP2pPeerManagementApiChecksAsync()
                     throw new InvalidOperationException("UUID-only P2P manager did not start empty and enabled");
                 var runtimeOnlyAutoStatus = await runtimeOnlyManager.GetAutoStatusAsync();
                 if (runtimeOnlyAutoStatus.Available || runtimeOnlyAutoStatus.BlacklistedPeers != 1 ||
-                    !runtimeOnlyAutoStatus.BlacklistedPeerSample.Contains("127.0.0.1:9", StringComparer.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("legacy blacklist migration or off-mainnet status was incorrect");
+                    !runtimeOnlyAutoStatus.BlacklistedPeerSample.Contains("127.0.0.1:8", StringComparer.OrdinalIgnoreCase) ||
+                    !(await runtimeOnlyManager.GetPeersAsync()).Any(peer => peer.IsManaged && peer.Peer == "127.0.0.1:9"))
+                    throw new InvalidOperationException("current state snapshot or off-mainnet status was not restored");
                 await runtimeOnlyManager.AddPeerAsync("127.0.0.1:9");
                 runtimeOnlyAutoStatus = await runtimeOnlyManager.GetAutoStatusAsync();
-                if (runtimeOnlyAutoStatus.BlacklistedPeers != 0 ||
+                if (runtimeOnlyAutoStatus.BlacklistedPeers != 1 ||
                     !(await runtimeOnlyManager.GetPeersAsync()).Any(peer => peer.IsManaged && peer.Peer == "127.0.0.1:9"))
-                    throw new InvalidOperationException("manual add did not whitelist a migrated legacy cooldown peer");
+                    throw new InvalidOperationException("manual add did not preserve the unrelated blacklist entry");
                 try
                 {
                     await runtimeOnlyManager.UpdateAutoSettingsAsync(
@@ -1010,7 +1010,7 @@ static async Task RunP2pPeerManagementApiChecksAsync()
         var disabledQueue = new BlockSubmitQueue(disabledCfg, rpc, disabledMetrics);
         var disabledEngine = new TemplateEngine(disabledCfg, rpc, disabledMetrics, disabledQueue);
         var disabledManager = new P2pFastPeerManager(disabledCfg, disabledEngine, rpc);
-        if (disabledManager.IsEnabled || File.Exists(Path.Combine(disabledRoot, "p2p-fast-peers.json")))
+        if (disabledManager.IsEnabled || File.Exists(Path.Combine(disabledRoot, "p2p-fast-auto.json")))
             throw new InvalidOperationException("P2P-fast started without a configured peer or management UUID");
 
         var disabledApi = new DashboardApi(disabledCfg, disabledMetrics, disabledEngine, disabledManager);
@@ -1190,11 +1190,11 @@ static async Task RunAutoPeerDeleteApiCheckAsync()
                 pinned.FastBlockCount < autoPeerToPin.FastBlockCount)
                 throw new InvalidOperationException("pinning an automatic peer did not preserve its runtime state as a manual peer");
         }
-        var manualPeers = JsonSerializer.Deserialize<string[]>(
-            await File.ReadAllTextAsync(Path.Combine(root, "p2p-fast-peers.json")));
-        if (manualPeers?.Contains(autoPeerToPin.Peer, StringComparer.OrdinalIgnoreCase) != true ||
+        var manualState = JsonSerializer.Deserialize<PersistedAutoPeerState>(
+            await File.ReadAllTextAsync(Path.Combine(root, "p2p-fast-auto.json")), AppConfig.JsonOptions());
+        if (manualState?.FixedPeers?.Contains(autoPeerToPin.Peer, StringComparer.OrdinalIgnoreCase) != true ||
             (await manager.GetPeersAsync()).Any(peer => peer.Peer == autoPeerToPin.Peer && peer.IsAuto))
-            throw new InvalidOperationException("pinned automatic peer was not persisted as a manual runtime peer");
+            throw new InvalidOperationException("pinned automatic peer was not persisted in the current state snapshot");
 
         using var delete = await client.DeleteAsync("/api/p2p-fast/peers?peer=8.8.8.8%3A8333");
         if (delete.StatusCode != System.Net.HttpStatusCode.OK)

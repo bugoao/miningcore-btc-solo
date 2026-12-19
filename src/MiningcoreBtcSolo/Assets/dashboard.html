@@ -151,9 +151,8 @@ function fmtFixed(value,digits){return num(value).toFixed(digits)}
 function fmtCompact(value){var n=Math.abs(num(value)),units=['','K','M','G','T','P','E','Z','Y'],index=0;if(!n)return'0';while(n>=1000&&index<units.length-1){n/=1000;index++}return n.toFixed(n>=100?1:2)+units[index]}
 /** SI hashrate from H/s: H/s, kH/s, MH/s, GH/s, TH/s, PH/s, EH/s, … */
 function fmtHashrate(value){var n=Math.abs(num(value)),units=['H/s','kH/s','MH/s','GH/s','TH/s','PH/s','EH/s','ZH/s','YH/s'],index=0;if(!n)return'--';while(n>=1000&&index<units.length-1){n/=1000;index++}var digits=n>=100?1:(n>=10?2:3);return n.toFixed(digits)+' '+units[index]}
-/** Prefer hashrate_hps; fall back to legacy hashrate_th_s / worker.hashrate (TH/s). */
-function hashrateHpsFromStats(stats){if(stats&&stats.hashrate_hps!=null&&isFinite(num(stats.hashrate_hps)))return num(stats.hashrate_hps);return num(stats&&stats.hashrate_th_s)*1e12}
-function hashrateHpsFromWorker(worker){if(worker&&worker.hashrate_hps!=null&&isFinite(num(worker.hashrate_hps)))return num(worker.hashrate_hps);return num(worker&&worker.hashrate)*1e12}
+function hashrateHpsFromStats(stats){return num(stats&&stats.hashrate_hps)}
+function hashrateHpsFromWorker(worker){return num(worker&&worker.hashrate_hps)}
 function fmtDuration(value){var seconds=Math.max(0,Math.floor(num(value))),days=Math.floor(seconds/86400),hours,minutes,parts=[];seconds%=86400;hours=Math.floor(seconds/3600);seconds%=3600;minutes=Math.floor(seconds/60);if(days)parts.push(days+'d');if(hours||parts.length)parts.push(hours+'h');if(minutes||parts.length)parts.push(minutes+'m');parts.push(seconds%60+'s');return parts.join(' ')}
 function pad2(value){return value<10?'0'+value:String(value)}
 function fmtDateTime(ms){var date;if(!num(ms))return'--';date=new Date(num(ms));return date.getFullYear()+'-'+pad2(date.getMonth()+1)+'-'+pad2(date.getDate())+' '+pad2(date.getHours())+':'+pad2(date.getMinutes())+':'+pad2(date.getSeconds())}

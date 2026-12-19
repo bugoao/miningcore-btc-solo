@@ -61,7 +61,6 @@ public sealed class TemplateEngine
     private GbtScalarIdentity? _lastAppliedGbtScalarIdentity;
     private long _appliedGbtGeneration;
     private long _rpcDeadlineMs = long.MaxValue;
-    private long _fastConfirmationDeadlineMs = long.MaxValue;
     private bool _fastParentConfirmed;
     private int _chainTipMismatch;
     private string? _expiredFastAnchor;
@@ -121,10 +120,9 @@ public sealed class TemplateEngine
 
     // A held longpoll is normal. Only a verified tip or an applied template renews
     // the lease. In-flight RPCs, failures and P2P announcements cannot extend it.
-    public bool MiningSuspended => RpcWorkExpired || FastWorkExpired || Volatile.Read(ref _chainTipMismatch) != 0;
+    public bool MiningSuspended => RpcWorkExpired || Volatile.Read(ref _chainTipMismatch) != 0;
 
     internal bool RpcWorkExpired => Environment.TickCount64 >= Volatile.Read(ref _rpcDeadlineMs);
-    private bool FastWorkExpired => Environment.TickCount64 >= Volatile.Read(ref _fastConfirmationDeadlineMs);
 
     public bool TryUseActiveMiningJob(Action<JobTemplate> action)
     {
@@ -536,17 +534,13 @@ public sealed class TemplateEngine
                             {
                                 var matchesActive = string.Equals(tip, _active.PrevhashBe, StringComparison.OrdinalIgnoreCase);
                                 if (_active.Source == TemplateSource.P2pFast && matchesActive)
-                                {
                                     _fastParentConfirmed = true;
-                                    if (!FastWorkExpired)
-                                        Volatile.Write(ref _fastConfirmationDeadlineMs, long.MaxValue);
-                                }
                                 var matches = matchesActive || (_active.Source == TemplateSource.P2pFast &&
                                     !_fastParentConfirmed && string.Equals(tip, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase));
                                 var expired = RpcWorkExpired;
                                 if (!expired)
                                     RenewRpcDeadline();
-                                requestTemplate = expired || (FastWorkExpired && matchesActive);
+                                requestTemplate = expired;
                                 if (matches)
                                 {
                                     if (!_metrics.LastRefreshOk)
@@ -916,7 +910,7 @@ public sealed class TemplateEngine
                 {
                     if (_appliedGbtGeneration != observedGeneration)
                         return;
-                    if (IsWaitingOnFastParent(gbtHeight, gbtPrev) &&
+                    if (IsWaitingOnFastParent(gbtHeight, gbtPrev) && !RpcWorkExpired &&
                         !(fastParentInvalid && _active.Epoch == observedEpoch))
                     {
                         ObserveLaggingCore(gbt.LongPollId, source);
@@ -973,7 +967,7 @@ public sealed class TemplateEngine
                         return;
                     // P2P may have advanced while this candidate was being built.
                     if (_active.Epoch != observedEpoch && _active.Source == TemplateSource.P2pFast &&
-                        ClassifyGbtTip(_active, gbtPrev, gbtHeight) == GbtTipRelation.Behind)
+                        ClassifyGbtTip(_active, gbtPrev, gbtHeight) == GbtTipRelation.Behind && !RpcWorkExpired)
                     {
                         if (verifyTip && IsWaitingOnFastParent(gbtHeight, gbtPrev))
                             ObserveLaggingCore(gbt.LongPollId, source);
@@ -997,7 +991,8 @@ public sealed class TemplateEngine
                     _longpollId = gbt.LongPollId;
                     var confirmsFast = _active.Source == TemplateSource.P2pFast &&
                         ClassifyGbtTip(_active, gbtPrev, gbtHeight) == GbtTipRelation.SameTip;
-                    clean = (!confirmsFast && suspended) || ShouldCleanGbtUpdate(_active, job);
+                    clean = (recovering && RpcWorkExpired) ||
+                        (!confirmsFast && suspended) || ShouldCleanGbtUpdate(_active, job);
                 }
 
                 // Publish first so miners see the job ASAP; network hashrate is dashboard-only.
@@ -1294,9 +1289,6 @@ public sealed class TemplateEngine
                 }
                 _active = job;
                 _fastParentConfirmed = false;
-                Volatile.Write(ref _fastConfirmationDeadlineMs, authoritative
-                    ? long.MaxValue
-                    : Environment.TickCount64 + _cfg.Runtime.RpcOutageGraceSecs * 1000L);
                 _lastTemplateKey = job.TemplateKey;
                 if (clean)
                 {

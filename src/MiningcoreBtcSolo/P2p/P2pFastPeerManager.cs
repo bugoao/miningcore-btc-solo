@@ -25,7 +25,6 @@ public sealed class P2pFastPeerManager
     private readonly TemplateEngine _engine;
     private readonly Func<CancellationToken, Task<List<AutoPeerCandidate>>> _discoverPeers;
     private readonly P2pFastPeer _client;
-    private readonly string _peerFilePath;
     private readonly string _autoStateFilePath;
     private readonly SemaphoreSlim _mutationGate = new(1, 1);
     private readonly SemaphoreSlim _autoRefreshSignal = new(0, 1);
@@ -39,7 +38,6 @@ public sealed class P2pFastPeerManager
     private readonly PeerRuntime? _configuredRuntime;
     private readonly string? _configuredPeer;
     private string[] _managedPeers = Array.Empty<string>();
-    private string[]? _mirroredPeers;
     private P2pFastAutoSettings _autoSettings = P2pFastAutoSettings.Default;
     private int _autoCandidateCount;
     private long _lastAutoDiscoveryMs;
@@ -82,7 +80,6 @@ public sealed class P2pFastPeerManager
         var fullDataDir = Path.IsPathRooted(dataDir)
             ? dataDir
             : Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), dataDir));
-        _peerFilePath = Path.Combine(fullDataDir, "p2p-fast-peers.json");
         _autoStateFilePath = Path.Combine(fullDataDir, "p2p-fast-auto.json");
         var discovery = new P2pAddressDiscovery(fullDataDir, cfg.NetworkName);
         _discoverPeers = discoverPeers ?? (ct => discovery.DiscoverAsync(
@@ -92,7 +89,6 @@ public sealed class P2pFastPeerManager
             peer => _blacklistedPeers.ContainsKey(peer), ct));
     }
 
-    public string PeerFilePath => _peerFilePath;
     public bool IsEnabled => _enabled;
 
     public async Task RunAsync(CancellationToken ct)
@@ -335,8 +331,6 @@ public sealed class P2pFastPeerManager
         {
             await ReconcilePeersAsync();
         }
-        // This file remains an export-compatible mirror. The state snapshot is authoritative.
-        await MirrorPeersAsync();
     }
 
     public async Task<bool> RemovePeerAsync(string peer, CancellationToken ct = default)
@@ -439,7 +433,6 @@ public sealed class P2pFastPeerManager
                 _fixedHistory.Remove(peer);
             }
             await ReconcilePeersAsync();
-            await MirrorPeersAsync();
             RequestPeerMaintenance();
         }
         finally
@@ -536,30 +529,17 @@ public sealed class P2pFastPeerManager
         string[] peers = Array.Empty<string>();
         if (_managementEnabled)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_peerFilePath)!);
-            if (File.Exists(_peerFilePath))
-            {
-                try
-                {
-                    var stored = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(_peerFilePath, ct))
-                                 ?? Array.Empty<string>();
-                    peers = NormalizeStoredPeers(stored);
-                }
-                catch (Exception ex) when (ex is JsonException or IOException or ArgumentException)
-                {
-                    SoloLog.Warn("p2p fast peer file could not be loaded; configured peer remains active",
-                        ("path", _peerFilePath), ("error", ex.Message));
-                }
-            }
-
+            var stateDirectory = Path.GetDirectoryName(_autoStateFilePath);
+            if (string.IsNullOrEmpty(stateDirectory))
+                throw new InvalidOperationException("P2P state directory is missing");
+            Directory.CreateDirectory(stateDirectory);
             if (File.Exists(_autoStateFilePath))
             {
                 try
                 {
                     var persisted = JsonSerializer.Deserialize<PersistedAutoPeerState>(
                         await File.ReadAllTextAsync(_autoStateFilePath, ct), AppConfig.JsonOptions());
-                    if (persisted?.FixedPeers != null)
-                        peers = NormalizeStoredPeers(persisted.FixedPeers);
+                    peers = NormalizeStoredPeers(persisted?.FixedPeers ?? Array.Empty<string>());
                     if (persisted?.Settings != null)
                     {
                         try
@@ -581,17 +561,6 @@ public sealed class P2pFastPeerManager
                         }
                     }
 
-                    // Old cooldown entries represented peers already rejected or evicted.
-                    if (persisted?.Cooldowns != null)
-                    {
-                        foreach (var peer in persisted.Cooldowns)
-                        {
-                            if (peer == null)
-                                continue;
-                            try { _blacklistedPeers.TryAdd(NormalizeConfiguredPeer(peer.Peer, _cfg.NetworkName), 0); }
-                            catch (ArgumentException) { }
-                        }
-                    }
                     if (persisted?.PeerHistory != null)
                     {
                         foreach (var record in persisted.PeerHistory)
@@ -620,7 +589,7 @@ public sealed class P2pFastPeerManager
                             string normalized;
                             try { normalized = NormalizeConfiguredPeer(record.Peer, _cfg.NetworkName); }
                             catch (ArgumentException) { continue; }
-                            if ((persisted.FixedPeers == null || peers.Contains(normalized, StringComparer.OrdinalIgnoreCase)) &&
+                            if (peers.Contains(normalized, StringComparer.OrdinalIgnoreCase) &&
                                 !_blacklistedPeers.ContainsKey(normalized) &&
                                 record.FastBlockCount is >= 0 and <= 1_000_000_000_000 &&
                                 IsUnixMilliseconds(record.LastFastBlockMs) &&
@@ -628,9 +597,6 @@ public sealed class P2pFastPeerManager
                                 record.LastFastBlockMs <= nowMs && record.FixedSinceMs <= nowMs)
                                 _fixedHistory[normalized] = record with { Peer = normalized };
                         }
-                        // Recover older two-file promotions that committed history before the peer list.
-                        if (persisted.FixedPeers == null)
-                            peers = NormalizeStoredPeers(peers.Concat(_fixedHistory.Keys));
                     }
                 }
                 catch (Exception ex) when (ex is JsonException or IOException or ArgumentException)
@@ -677,14 +643,13 @@ public sealed class P2pFastPeerManager
         if (_managementEnabled)
         {
             await SaveAutoStateAsync(ct);
-            await MirrorPeersAsync();
         }
         await ReconcilePeersAsync();
         SoloLog.Info("p2p fast peer manager ready",
             ("configured_peer", _configuredPeer ?? "none"),
             ("management_enabled", _managementEnabled),
             ("managed_peers", peers.Length),
-            ("peer_file", _managementEnabled ? _peerFilePath : "disabled"));
+            ("state_file", _managementEnabled ? _autoStateFilePath : "disabled"));
     }
 
     private string[] NormalizeStoredPeers(IEnumerable<string> peers)
@@ -994,7 +959,6 @@ public sealed class P2pFastPeerManager
             _managed.TryRemove(entry.Peer, out _);
             _autoManaged.TryRemove(entry.Peer, out _);
         }
-        await MirrorPeersAsync();
     }
 
     private async Task PeerMaintenanceLoopAsync(CancellationToken ct)
@@ -1038,7 +1002,6 @@ public sealed class P2pFastPeerManager
             {
                 if (historyDirty)
                     await SaveAutoStateAsync(ct);
-                await MirrorPeersAsync();
                 return;
             }
 
@@ -1379,37 +1342,6 @@ public sealed class P2pFastPeerManager
         return new ProbeResult(samples.Min(), samples.Count);
     }
 
-    private async Task SavePeersAsync(string[] peers, CancellationToken ct)
-    {
-        var temp = _peerFilePath + ".tmp";
-        var json = JsonSerializer.Serialize(peers, AppConfig.JsonOptions());
-        try
-        {
-            await File.WriteAllTextAsync(temp, json, ct);
-            File.Move(temp, _peerFilePath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temp))
-                File.Delete(temp);
-        }
-    }
-
-    private async Task MirrorPeersAsync()
-    {
-        if (_mirroredPeers != null && _managedPeers.SequenceEqual(_mirroredPeers, StringComparer.OrdinalIgnoreCase))
-            return;
-        try
-        {
-            await SavePeersAsync(_managedPeers, CancellationToken.None);
-            _mirroredPeers = _managedPeers;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            SoloLog.Warn("p2p peer export mirror could not be updated; state snapshot remains authoritative", ("error", ex.Message));
-        }
-    }
-
     private PeerRuntime? FindEntry(string peer)
     {
         if (_managed.TryGetValue(peer, out var managed))
@@ -1504,7 +1436,6 @@ public sealed class P2pFastPeerManager
                 {
                     await SaveAutoStateAsync(CancellationToken.None);
                     await PromoteFastPeersAsync(CancellationToken.None);
-                    await MirrorPeersAsync();
                 }
                 catch (Exception ex) { SoloLog.Warn("failed to save p2p peer history at shutdown", ("error", ex.Message)); }
             }
@@ -1861,10 +1792,8 @@ internal sealed record PersistedAutoPeerState(
     string[]? BlacklistedPeers,
     PersistedAutoPeerRecord[]? PeerHistory)
 {
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public PersistedAutoCooldown[]? Cooldowns { get; init; }
     public PersistedFixedPeerRecord[]? FixedPeerHistory { get; init; }
-    public string[]? FixedPeers { get; init; }
+    public string[] FixedPeers { get; init; } = Array.Empty<string>();
 }
 
 internal sealed record PersistedFixedPeerRecord(
@@ -1872,8 +1801,6 @@ internal sealed record PersistedFixedPeerRecord(
     long FastBlockCount,
     long LastFastBlockMs,
     long FixedSinceMs);
-
-internal sealed record PersistedAutoCooldown(string Peer, string RetryAfterUtc);
 
 internal sealed record PersistedAutoPeerRecord(
     string Peer,

@@ -201,9 +201,7 @@ public sealed class DashboardApi
             {
                 ["gateway_version"] = AppInfo.DashboardVersion,
                 ["uptime_seconds"] = _metrics.UptimeSeconds,
-                // Prefer hashrate_hps (SI). hashrate_th_s kept for older clients.
                 ["hashrate_hps"] = hashrateHps,
-                ["hashrate_th_s"] = hashrateHps / 1e12,
                 ["hashrate_window_secs"] = MetricsStore.HashrateWindowMs / 1000,
                 ["connections"] = _metrics.Connections,
                 ["subscriptions"] = _metrics.Subscriptions,

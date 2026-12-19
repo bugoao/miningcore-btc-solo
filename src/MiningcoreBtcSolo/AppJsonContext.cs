@@ -7,6 +7,7 @@ namespace MiningcoreBtcSolo;
     PropertyNameCaseInsensitive = true,
     ReadCommentHandling = JsonCommentHandling.Skip,
     AllowTrailingCommas = true,
+    UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     WriteIndented = true)]
 [JsonSerializable(typeof(AppConfig))]
 internal partial class AppJsonContext : JsonSerializerContext;

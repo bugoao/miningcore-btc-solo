@@ -191,9 +191,8 @@ internal static class P2pPeerLifecycleChecks
             ]
         };
         var statePath = Path.Combine(root, "p2p-fast-auto.json");
-        var peersPath = Path.Combine(root, "p2p-fast-peers.json");
+        state = state with { FixedPeers = peers };
         await File.WriteAllTextAsync(statePath, JsonSerializer.Serialize(state, AppConfig.JsonOptions()));
-        await File.WriteAllTextAsync(peersPath, JsonSerializer.Serialize(peers));
         using var rpc = new BitcoinRpcClient("http://127.0.0.1:1", "unused", "unused");
         var manager = new P2pFastPeerManager(cfg, CreateEngine(cfg, rpc), rpc);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -201,9 +200,9 @@ internal static class P2pPeerLifecycleChecks
         try
         {
             var initial = await manager.GetPeersAsync();
-            var legacy = initial.Single(p => p.Peer == peers[4]);
-            if (legacy.FixedSinceMs < nowMs)
-                throw new InvalidOperationException("legacy fixed peer was not given a persistent initial inactivity timestamp");
+            var newPeer = initial.Single(p => p.Peer == peers[4]);
+            if (newPeer.FixedSinceMs < nowMs)
+                throw new InvalidOperationException("new fixed peer was not given a persistent initial inactivity timestamp");
             await manager.UpdateAutoSettingsAsync(settings);
             await WaitForAsync(async () => !(await manager.GetPeersAsync()).Any(p => p.Peer == peers[0] || p.Peer == peers[1]),
                 "inactive fixed peers were not removed with discovery disabled");
@@ -223,10 +222,9 @@ internal static class P2pPeerLifecycleChecks
             await WaitForAsync(async () => !(await manager.GetPeersAsync()).Any(p => p.Peer == peers[3]),
                 "retrying peer was not pruned after one minute");
             var persisted = JsonSerializer.Deserialize<PersistedAutoPeerState>(await File.ReadAllTextAsync(statePath), AppConfig.JsonOptions())!;
-            var storedPeers = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(peersPath))!;
             foreach (var removed in new[] { peers[0], peers[1], peers[3] })
             {
-                if (persisted.BlacklistedPeers?.Contains(removed) != true || storedPeers.Contains(removed) ||
+                if (persisted.BlacklistedPeers?.Contains(removed) != true || persisted.FixedPeers?.Contains(removed) == true ||
                     persisted.FixedPeerHistory?.Any(p => p.Peer == removed) == true)
                     throw new InvalidOperationException("timed-out peer removal/blacklist/history was not persisted");
             }
@@ -279,45 +277,39 @@ internal static class P2pPeerLifecycleChecks
         var expired = "127.0.0.1:11";
         var winner = "127.0.0.1:12";
         var statePath = Path.Combine(root, "p2p-fast-auto.json");
-        var mirrorPath = Path.Combine(root, "p2p-fast-peers.json");
         try
         {
-            foreach (var legacy in new[] { false, true })
+            var state = new PersistedAutoPeerState(new(false, 30, 24, false, 2), ["127.0.0.1:9"],
+                [new(winner, 3, now - 1000, now - 10_000)])
             {
-                var state = new PersistedAutoPeerState(new(false, 30, 24, false, 2), ["127.0.0.1:9"],
-                    [new(winner, 3, now - 1000, now - 10_000)])
-                {
-                    FixedPeers = legacy ? null : [kept, expired],
-                    FixedPeerHistory =
-                    [
-                        new("invalid-peer:70000", 1, now, now), null!,
-                        new(kept, 9, now - 1000, now - 100 * 3_600_000L),
-                        new(expired, 1, now - 3 * 3_600_000L, now - 10 * 3_600_000L)
-                    ]
-                };
-                await File.WriteAllTextAsync(statePath, JsonSerializer.Serialize(state, AppConfig.JsonOptions()));
-                // Simulate a crash after the state commit and before its export mirror update.
-                await File.WriteAllTextAsync(mirrorPath, legacy ? "[]" : "[\"127.0.0.1:9\",\"127.0.0.1:13\"]");
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var manager = new P2pFastPeerManager(cfg, CreateEngine(cfg, rpc), rpc);
-                var run = manager.RunAsync(cts.Token);
-                try
-                {
-                    var restored = await manager.GetPeersAsync();
-                    if (restored.Count != 2 || restored.Any(p => !p.IsManaged) ||
-                        !restored.Any(p => p.Peer == kept && p.FastBlockCount == 9 && p.FixedSinceMs == now - 100 * 3_600_000L) ||
-                        !restored.Any(p => p.Peer == winner && p.FastBlockCount == 3))
-                        throw new InvalidOperationException("atomic/legacy recovery lost a fixed peer, pending winner, or activity history");
-                    var blacklist = await manager.GetAutoStatusAsync();
-                    if (!blacklist.BlacklistedPeerSample.Contains(expired) || !blacklist.BlacklistedPeerSample.Contains("127.0.0.1:9"))
-                        throw new InvalidOperationException("startup did not prune an offline-expired peer before reconnecting");
-                    var mirrored = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(mirrorPath))!;
-                    if (mirrored.Length != 2 || !mirrored.Contains(kept) || !mirrored.Contains(winner))
-                        throw new InvalidOperationException("startup did not repair a stale peer export mirror");
-                }
-                finally { cts.Cancel(); await run; }
+                FixedPeers = [kept, expired],
+                FixedPeerHistory =
+                [
+                    new("invalid-peer:70000", 1, now, now), null!,
+                    new(kept, 9, now - 1000, now - 100 * 3_600_000L),
+                    new(expired, 1, now - 3 * 3_600_000L, now - 10 * 3_600_000L)
+                ]
+            };
+            await File.WriteAllTextAsync(statePath, JsonSerializer.Serialize(state, AppConfig.JsonOptions()));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var manager = new P2pFastPeerManager(cfg, CreateEngine(cfg, rpc), rpc);
+            var run = manager.RunAsync(cts.Token);
+            try
+            {
+                var restored = await manager.GetPeersAsync();
+                if (restored.Count != 2 || restored.Any(p => !p.IsManaged) ||
+                    !restored.Any(p => p.Peer == kept && p.FastBlockCount == 9 && p.FixedSinceMs == now - 100 * 3_600_000L) ||
+                    !restored.Any(p => p.Peer == winner && p.FastBlockCount == 3))
+                    throw new InvalidOperationException("current state recovery lost a fixed peer, pending winner, or activity history");
+                var blacklist = await manager.GetAutoStatusAsync();
+                if (!blacklist.BlacklistedPeerSample.Contains(expired) || !blacklist.BlacklistedPeerSample.Contains("127.0.0.1:9"))
+                    throw new InvalidOperationException("startup did not prune an offline-expired peer before reconnecting");
+                var saved = JsonSerializer.Deserialize<PersistedAutoPeerState>(await File.ReadAllTextAsync(statePath), AppConfig.JsonOptions())!;
+                if (saved.FixedPeers?.Length != 2 || saved.FixedPeers.Any(peer => peer == expired || peer == "127.0.0.1:9"))
+                    throw new InvalidOperationException("startup did not commit the pruned peer list in the current state snapshot");
             }
-            Console.WriteLine("PASS atomic/legacy promotion recovery, malformed-history isolation, offline expiry, and discovery-independent winners");
+            finally { cts.Cancel(); await run; }
+            Console.WriteLine("PASS current state recovery, malformed-history isolation, offline expiry, and discovery-independent winners");
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -332,7 +324,6 @@ internal static class P2pPeerLifecycleChecks
         var manager = new P2pFastPeerManager(cfg, engine, rpc);
         var run = manager.RunAsync(cts.Token);
         var statePath = Path.Combine(root, "p2p-fast-auto.json");
-        var mirrorPath = Path.Combine(root, "p2p-fast-peers.json");
         var peer = "127.0.0.1:1";
         try
         {
@@ -372,14 +363,10 @@ internal static class P2pPeerLifecycleChecks
             if (refreshed.FastBlockCount != 1 || refreshed.LastFastBlockMs == 0)
                 throw new InvalidOperationException("publication count and timestamp were not updated together");
 
-            Directory.CreateDirectory(mirrorPath + ".tmp");
             await manager.AddPeerAsync("127.0.0.1:2");
             await manager.RemovePeerAsync(peer);
             cts.Cancel();
             await run;
-            var staleMirror = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(mirrorPath))!;
-            if (!staleMirror.Contains(peer))
-                throw new InvalidOperationException("mirror-write failure injection did not leave the expected stale file");
             using var restartCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var restarted = new P2pFastPeerManager(cfg, CreateEngine(cfg, rpc), rpc);
             var restart = restarted.RunAsync(restartCts.Token);
@@ -388,10 +375,10 @@ internal static class P2pPeerLifecycleChecks
                 var restored = await restarted.GetPeersAsync();
                 if (restored.Count != 1 || restored[0].Peer != "127.0.0.1:2" ||
                     !(await restarted.GetAutoStatusAsync()).BlacklistedPeerSample.Contains(peer))
-                    throw new InvalidOperationException("stale export mirror resurrected a removed peer or lost a committed addition");
+                    throw new InvalidOperationException("current state restart restored an incorrect fixed-peer set");
             }
             finally { restartCts.Cancel(); await restart; }
-            Console.WriteLine("PASS add/delete/timeout/settings write-failure rollback, fresh-record recheck, and stale-mirror restart");
+            Console.WriteLine("PASS add/delete/timeout/settings write-failure rollback, fresh-record recheck, and current-state restart");
         }
         finally { cts.Cancel(); await run; Directory.Delete(root, recursive: true); }
     }

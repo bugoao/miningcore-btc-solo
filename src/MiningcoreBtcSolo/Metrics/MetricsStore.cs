@@ -335,7 +335,6 @@ public sealed class MetricsStore
                     user_agent = w.UserAgent,
                     extranonce1 = w.Extranonce1,
                     best_diff = w.BestDiff,
-                    hashrate = hps / 1e12,
                     hashrate_hps = hps,
                     assigned_difficulty = w.AssignedDifficulty,
                     last_share_ms = w.LastShareMs
@@ -664,8 +663,6 @@ public sealed class WorkerDto
     public string user_agent { get; set; } = "";
     public string extranonce1 { get; set; } = "";
     public double best_diff { get; set; }
-    /// <summary>Legacy: TH/s (hashrate_hps / 1e12).</summary>
-    public double hashrate { get; set; }
     /// <summary>Measured hashrate in H/s (sliding window).</summary>
     public double hashrate_hps { get; set; }
     public double assigned_difficulty { get; set; }

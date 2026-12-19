@@ -23,8 +23,7 @@ internal static class SerializationChecks
               },
               "coinbase": { "address": "{{address}}", "message": "矿工-test", },
               "stratum": { "extranonce2_size": 8, },
-              "runtime": { "p2p_fast_timeout_secs": 0, "rpc_outage_grace_secs": 40 },
-              "future_setting": { "ignored": true },
+              "runtime": { "rpc_outage_grace_secs": 40 },
             }
             """;
         try
@@ -44,6 +43,19 @@ internal static class SerializationChecks
             var cookieConfig = AppConfig.Load(path);
             if (cookieConfig.Bitcoind.RpcCookieFile != "regtest/.cookie" || cookieConfig.Bitcoind.SubmitTimeoutSecs != 1)
                 throw new InvalidOperationException("RPC cookie or submit timeout configuration was ignored");
+
+            var unsupportedConfig = json.Replace("\"coinbase\":", "\"unsupported_option\": true, \"coinbase\":", StringComparison.Ordinal);
+            File.WriteAllText(path, unsupportedConfig);
+            try
+            {
+                AppConfig.Load(path);
+                throw new InvalidOperationException("unsupported configuration fields passed validation");
+            }
+            catch (JsonException)
+            {
+                // The first-release configuration schema rejects unrecognized fields.
+            }
+
             foreach (var invalid in new[]
                      {
                          "\"rpc_user\": \"ambiguous\"", "\"rpc_password\": \"ambiguous\"",
@@ -74,7 +86,7 @@ internal static class SerializationChecks
         {
             File.Delete(path);
         }
-        Console.WriteLine("PASS generated configuration JSON compatibility");
+        Console.WriteLine("PASS current configuration schema and validation");
     }
 
     public static async Task RunRpcChecksAsync()
