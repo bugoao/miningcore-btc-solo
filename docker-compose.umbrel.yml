@@ -26,7 +26,7 @@
 services:
   miningcore-btc-solo:
     # Replace with your published GHCR image (lowercase owner/repo).
-    image: ghcr.io/it2hub/miningcore-btc-solo:latest
+    image: ghcr.io/xxxx/miningcore-btc-solo:latest
     container_name: miningcore-btc-solo
     restart: unless-stopped
     # Do NOT use network_mode: host on Umbrel — host mode leaves the
