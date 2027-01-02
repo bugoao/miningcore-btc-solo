@@ -170,8 +170,6 @@ public sealed class TemplateEngine
 
     public JobLookupResult FindJob(string jobId)
     {
-        if (MiningSuspended)
-            return new JobLookupResult(JobLookupStatus.Expired, null);
         lock (_jobLock)
         {
             var now = RetirementNowTicks;
@@ -187,7 +185,7 @@ public sealed class TemplateEngine
             if (registration != null)
             {
                 return LookupRetainedJob(registration.Job, registration.RetiredByEpoch.HasValue,
-                    registration.FastBlockCandidateDeadline?.Timestamp, registration.FastShareGraceDeadline?.Timestamp, now);
+                    registration.BlockCandidateDeadline?.Timestamp, registration.ShareGraceDeadline?.Timestamp, now, MiningSuspended);
             }
 
             if (_expiredJobIds.TryGetValue(jobId, out var tombstoneUntil))
@@ -203,8 +201,6 @@ public sealed class TemplateEngine
 
     public JobLookupResult FindJob(ulong jobKey)
     {
-        if (MiningSuspended)
-            return new JobLookupResult(JobLookupStatus.Expired, null);
         if (jobKey == 0)
             return new JobLookupResult(JobLookupStatus.Unknown, null);
 
@@ -213,7 +209,7 @@ public sealed class TemplateEngine
         {
             if (entry.JobKey == jobKey)
                 return LookupRetainedJob(entry.Job, entry.Retired, entry.BlockCandidateDeadline,
-                    entry.ShareGraceDeadline, entry.BlockCandidateDeadline.HasValue ? RetirementNowTicks : default);
+                    entry.ShareGraceDeadline, entry.BlockCandidateDeadline.HasValue ? RetirementNowTicks : default, MiningSuspended);
         }
 
         var now = RetirementNowTicks;
@@ -227,15 +223,12 @@ public sealed class TemplateEngine
     }
 
     private static JobLookupResult LookupRetainedJob(JobTemplate job, bool retired,
-        long? blockCandidateUntil, long? shareGraceUntil, long now)
+        long? blockCandidateUntil, long? shareGraceUntil, long now, bool miningSuspended)
     {
-        if (blockCandidateUntil.HasValue)
-        {
-            if (now >= blockCandidateUntil.Value)
-                return new JobLookupResult(JobLookupStatus.Expired, null);
-            if (shareGraceUntil.HasValue && now >= shareGraceUntil.Value)
-                return new JobLookupResult(JobLookupStatus.BlockOnly, job);
-        }
+        if (blockCandidateUntil.HasValue && now >= blockCandidateUntil.Value)
+            return new JobLookupResult(JobLookupStatus.Expired, null);
+        if (miningSuspended || (shareGraceUntil.HasValue && now >= shareGraceUntil.Value))
+            return new JobLookupResult(JobLookupStatus.BlockOnly, job);
         return new JobLookupResult(retired ? JobLookupStatus.RetiredWithinGrace : JobLookupStatus.Available, job);
     }
 
@@ -261,9 +254,11 @@ public sealed class TemplateEngine
                     !entry.BroadcastCompletedTimestamp.HasValue)
                 {
                     entry.BroadcastCompletedTimestamp = completedAt;
-                    if (entry.FastBlockCandidateDeadline.HasValue && !entry.FastShareGraceDeadline.HasValue)
+                    var shareGraceUntil = completedAt.Add(TimeSpan.FromMilliseconds(_cfg.Stratum.LateShareGraceMs));
+                    if (!entry.ShareGraceDeadline.HasValue ||
+                        entry.ShareGraceDeadline.Value.HasReached(shareGraceUntil, useUtc))
                     {
-                        entry.FastShareGraceDeadline = completedAt.Add(TimeSpan.FromMilliseconds(_cfg.Stratum.LateShareGraceMs));
+                        entry.ShareGraceDeadline = shareGraceUntil;
                         lookupChanged = true;
                     }
                 }
@@ -677,7 +672,7 @@ public sealed class TemplateEngine
                                 var matches = matchesActive || (_active.Source == TemplateSource.P2pFast &&
                                     !_fastParentConfirmed && string.Equals(tip, _authoritative.PrevhashBe, StringComparison.OrdinalIgnoreCase));
                                 var expired = RpcWorkExpired;
-                                if (!expired)
+                                if (matches && !expired)
                                     RenewRpcDeadline();
                                 requestTemplate = expired;
                                 if (matches)
@@ -687,7 +682,7 @@ public sealed class TemplateEngine
                                 }
                                 else
                                 {
-                                    requestTemplate |= _active.Source == TemplateSource.P2pFast;
+                                    requestTemplate = true;
                                     Volatile.Write(ref _chainTipMismatch, 1);
                                     if (_metrics.LastRefreshOk)
                                     {
@@ -1419,36 +1414,33 @@ public sealed class TemplateEngine
                     else if (_expiredFastAnchor != job.PrevhashBe)
                         _expiredFastAnchor = null;
                     _authoritative = AuthoritativeJobSnapshot.FromJob(job);
-                    // A non-clean replacement keeps issued fast work valid on the same parent.
-                    if (clean && _active.Source == TemplateSource.P2pFast)
-                    {
-                        var candidateUntil = now.Add(TimeSpan.FromSeconds(_cfg.Runtime.RetiredJobMaxAgeSecs));
-                        var shareGraceUntil = now.Add(TimeSpan.FromMilliseconds(_cfg.Stratum.LateShareGraceMs));
-                        foreach (var entry in _jobs)
-                        {
-                            if (entry.Job.Source == TemplateSource.P2pFast && !entry.FastBlockCandidateDeadline.HasValue)
-                            {
-                                entry.RetiredByEpoch ??= epoch;
-                                entry.RetiredTimestamp ??= now;
-                                entry.FastBlockCandidateDeadline = candidateUntil;
-                                // On the same parent, a clean notification starts grace only after delivery.
-                                if (ClassifyGbtTip(entry.Job, job.PrevhashBe, job.Height) != GbtTipRelation.SameTip)
-                                    entry.FastShareGraceDeadline = shareGraceUntil;
-                            }
-                        }
-                    }
                 }
                 _active = job;
                 _fastParentConfirmed = false;
                 _lastTemplateKey = job.TemplateKey;
                 if (clean)
                 {
+                    var shareHardDeadline = now.Add(TimeSpan.FromSeconds(_cfg.Runtime.RetiredJobMaxAgeSecs));
+                    var candidateUntil = now.Add(TimeSpan.FromSeconds(
+                        Math.Max(_cfg.Runtime.BlockCandidateRetentionSecs, _cfg.Runtime.RetiredJobMaxAgeSecs)));
                     foreach (var entry in _jobs)
                     {
                         if (!entry.RetiredByEpoch.HasValue)
                         {
                             entry.RetiredByEpoch = epoch;
                             entry.RetiredTimestamp = now;
+                            entry.BlockCandidateDeadline = candidateUntil;
+                            entry.ShareGraceDeadline = shareHardDeadline;
+                        }
+                        // Authority can shorten fast-share grace even after an earlier
+                        // speculative clean retired it, without extending candidate life.
+                        if (authoritative && entry.Job.Source == TemplateSource.P2pFast &&
+                            ClassifyGbtTip(entry.Job, job.PrevhashBe, job.Height) != GbtTipRelation.SameTip)
+                        {
+                            var fastGraceUntil = now.Add(TimeSpan.FromMilliseconds(_cfg.Stratum.LateShareGraceMs));
+                            if (entry.ShareGraceDeadline is not { } deadline ||
+                                deadline.HasReached(fastGraceUntil, useUtc: false))
+                                entry.ShareGraceDeadline = fastGraceUntil;
                         }
                     }
                 }
@@ -1532,8 +1524,8 @@ public sealed class TemplateEngine
             var hardAgeExceeded = entry.RetiredTimestamp.HasValue &&
                 now.HasElapsedSince(entry.RetiredTimestamp.Value, maxAge, useUtc);
             var overMemoryBound = retiredCount > _cfg.Runtime.MaxRetiredJobs;
-            if (entry.FastBlockCandidateDeadline.HasValue &&
-                !now.HasReached(entry.FastBlockCandidateDeadline.Value, useUtc) && !overMemoryBound)
+            if (entry.BlockCandidateDeadline.HasValue &&
+                !now.HasReached(entry.BlockCandidateDeadline.Value, useUtc) && !overMemoryBound)
                 continue;
             if (!barrierAndGraceComplete && !hardAgeExceeded && !overMemoryBound)
                 continue;
@@ -1555,7 +1547,7 @@ public sealed class TemplateEngine
         {
             jobs[index++] = new JobLookupSnapshotEntry(
                 pair.Key, pair.Value.Job, pair.Value.RetiredByEpoch.HasValue,
-                pair.Value.FastBlockCandidateDeadline?.Timestamp, pair.Value.FastShareGraceDeadline?.Timestamp);
+                pair.Value.BlockCandidateDeadline?.Timestamp, pair.Value.ShareGraceDeadline?.Timestamp);
         }
 
         var expired = new ExpiredJobLookupEntry[_expiredJobKeys.Count];
@@ -1828,8 +1820,8 @@ internal sealed class JobRegistration(JobTemplate job)
     public long? RetiredByEpoch { get; set; }
     public JobRetentionTime? RetiredTimestamp { get; set; }
     public JobRetentionTime? BroadcastCompletedTimestamp { get; set; }
-    public JobRetentionTime? FastBlockCandidateDeadline { get; set; }
-    public JobRetentionTime? FastShareGraceDeadline { get; set; }
+    public JobRetentionTime? BlockCandidateDeadline { get; set; }
+    public JobRetentionTime? ShareGraceDeadline { get; set; }
 }
 
 // Production uses only Timestamp (elapsed TimeSpan ticks). The immutable UTC

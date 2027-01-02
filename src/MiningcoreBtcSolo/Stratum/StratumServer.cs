@@ -23,6 +23,7 @@ public sealed class StratumServer
     private readonly AppConfig _cfg;
     private readonly TimeProvider _timeProvider;
     private readonly TemplateEngine _engine;
+    private readonly Predicate<ulong> _isRetainedTemplate;
     private readonly MetricsStore _metrics;
     private readonly ConcurrentDictionary<Guid, ClientSession> _clients = new();
     private readonly ConcurrentDictionary<Guid, Task> _clientTasks = new();
@@ -44,6 +45,7 @@ public sealed class StratumServer
         _cfg = cfg;
         _timeProvider = timeProvider;
         _engine = engine;
+        _isRetainedTemplate = key => _engine.FindJob(key).Job != null;
         _metrics = metrics;
         _extranonceLeases = new ExtranonceLeasePool(cfg.Stratum.Extranonce1Size);
     }
@@ -302,6 +304,7 @@ public sealed class StratumServer
                             continue;
 
                         var difficultyBytes = ApplyPendingDifficultyForJob(client, notify.Job);
+                        client.PruneWorkAssignmentsBefore(0, _isRetainedTemplate);
                         client.RegisterWorkAssignment(
                             notify.Job.JobKey,
                             notify.Job,
@@ -1751,12 +1754,13 @@ public sealed class StratumServer
         throw new InvalidOperationException("could not derive a share target below the network difficulty");
     }
 
-    private static void QueueAssignedJob(
+    private void QueueAssignedJob(
         ClientSession session,
         JobTemplate job,
         bool clean,
         byte[]? difficultyFrame = null)
     {
+        session.PruneWorkAssignmentsBefore(0, _isRetainedTemplate);
         session.RegisterWorkAssignment(
             job.JobKey, job, session.Difficulty, session.Target);
 
@@ -2658,8 +2662,8 @@ internal sealed class ClientSession : IDisposable
     public void PruneSubmittedSharesBefore(long minimumEpoch) =>
         _submittedShares.PruneBefore(minimumEpoch);
 
-    public void PruneWorkAssignmentsBefore(long minimumEpoch) =>
-        _workAssignments.PruneBefore(minimumEpoch);
+    public void PruneWorkAssignmentsBefore(long minimumEpoch, Predicate<ulong>? isRetainedTemplate = null) =>
+        _workAssignments.PruneBefore(minimumEpoch, isRetainedTemplate);
 
     public bool TryGetMerkleRoot(
         string jobId,
@@ -3193,7 +3197,7 @@ internal sealed class WorkAssignmentTracker
         }
     }
 
-    public void PruneBefore(long minimumEpoch)
+    public void PruneBefore(long minimumEpoch, Predicate<ulong>? isRetainedTemplate = null)
     {
         lock (_gate)
         {
@@ -3203,7 +3207,8 @@ internal sealed class WorkAssignmentTracker
                 var issuedJobKey = _insertionOrder.Dequeue();
                 if (!_assignments.TryGetValue(issuedJobKey, out var assignment))
                     continue;
-                if (assignment.TemplateEpoch < minimumEpoch)
+                if (assignment.TemplateEpoch < minimumEpoch ||
+                    (isRetainedTemplate != null && !isRetainedTemplate(assignment.TemplateJobKey)))
                 {
                     _assignments.Remove(issuedJobKey);
                     RememberRetiredLocked(issuedJobKey, assignment.TemplateJobKey);

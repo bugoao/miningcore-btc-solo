@@ -9,6 +9,56 @@ namespace MiningcoreBtcSolo.Regtest;
 
 internal static class SerializationChecks
 {
+    public static void RunCommitmentConfigurationChecks()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "solo-segwit-config-" + Guid.NewGuid().ToString("N") + ".json");
+        var failures = new List<string>();
+        try
+        {
+            foreach (var (name, network) in new[]
+                     {
+                         ("mainnet", Network.Main), ("bitcoin", Network.Main),
+                         ("testnet", Network.TestNet), ("regtest", Network.RegTest)
+                     })
+            {
+                var address = new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, network).ToString();
+                foreach (var setting in new string?[] { null, "true", "false" })
+                {
+                    var commitment = setting == null ? "" : ", \"segwit_commitment\": " + setting;
+                    File.WriteAllText(path, $$"""
+                        {
+                          "network": "{{name}}",
+                          "bitcoind": { "rpc_user": "fixture", "rpc_password": "fixture" },
+                          "coinbase": { "address": "{{address}}"{{commitment}} }
+                        }
+                        """);
+                    try
+                    {
+                        var cfg = AppConfig.Load(path);
+                        if (setting == "false" || !cfg.Coinbase.SegwitCommitment)
+                            throw new InvalidOperationException("disabled commitment passed configuration validation");
+                    }
+                    catch (InvalidOperationException ex) when (setting == "false" &&
+                        ex.Message.StartsWith("coinbase.segwit_commitment", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    catch (Exception ex)
+                    {
+                        failures.Add($"{name}/{setting ?? "omitted"}: {ex.Message}");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+        if (failures.Count != 0)
+            throw new InvalidOperationException("SegWit configuration checks failed: " + string.Join("; ", failures));
+        Console.WriteLine("PASS SegWit commitment omitted/true accepted and false rejected on all supported networks (12 cases)");
+    }
+
     public static void RunConfigurationChecks()
     {
         var path = Path.Combine(Path.GetTempPath(), "solo-config-" + Guid.NewGuid().ToString("N") + ".json");

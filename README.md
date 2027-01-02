@@ -190,7 +190,7 @@ Tags: `latest`, `sha-<short>`, and version tags from `v*` releases.
 | `stratum.send_queue_capacity` | Bounded outbound frames per miner; full queues disconnect slow clients (default 64) |
 | `stratum.write_timeout_secs` | Per-frame socket write timeout before disconnect (default 10) |
 | `stratum.clean_broadcast_timeout_ms` | Deadline for a clean job to reach every live miner's TCP stack; laggards disconnect (default 1500) |
-| `stratum.late_share_grace_ms` | Retain clean-retired jobs after delivery for shares already in flight (default 2000) |
+| `stratum.late_share_grace_ms` | Ordinary-share grace after clean delivery, bounded by the retirement hard age (default 2000) |
 | `bitcoind.rpc_url` | Bitcoin Core JSON-RPC endpoint |
 | `bitcoind.rpc_user` and `rpc_password` | Basic authentication credentials. Omit both when using a cookie. |
 | `bitcoind.rpc_cookie_file` | Optional path to Core's cookie, read afresh each attempt. Relative paths use the process working directory. Mount its parent directory read-only so replacements are visible. |
@@ -201,7 +201,7 @@ Tags: `latest`, `sha-<short>`, and version tags from `v*` releases.
 | `bitcoind.p2p_fast_peer` | Single `host` or `host:port` peer (optional; always active and included alongside runtime peers when UUID management is enabled) |
 | `coinbase.address` | Fixed payout; must match `network` |
 | `coinbase.message` | Coinbase push message (ASCII) |
-| `coinbase.segwit_commitment` | Include BIP141 commitment from GBT |
+| `coinbase.segwit_commitment` | Must remain `true` (default) on all supported networks; `false` is rejected at startup. Includes the BIP141 commitment when supplied by GBT. |
 | `difficulty.min` / `max` / `default` | Share difficulty bounds (raise `max` for multi-TH/PH); the effective value is always clamped below the current network difficulty |
 | `difficulty.target_time_secs` | Desired seconds between accepted shares per connection |
 | `difficulty.retarget_time_secs` | Steady VarDiff interval; zero-share windows lower difficulty (default 30) |
@@ -213,14 +213,17 @@ Tags: `latest`, `sha-<short>`, and version tags from `v*` releases.
 | `runtime.keep_old_jobs` | Number of previous non-retired jobs to keep in addition to the active job (default 3), subject to the transaction byte budget |
 | `runtime.rpc_outage_grace_secs` | Maximum time since a verified template or matching Core tip before pausing work and disconnecting miners, 1–120 seconds, default 30 |
 | `runtime.max_retired_jobs` | Hard memory bound for clean-retired full templates (default 8) |
-| `runtime.retired_job_max_age_secs` | Hard retirement age if delivery/grace tracking cannot complete (default 15) |
+| `runtime.retired_job_max_age_secs` | Hard age for ordinary shares after retirement, even if clean delivery is lost (default 15) |
+| `runtime.block_candidate_retention_secs` | Candidate lifetime from first clean retirement, 1–300 seconds, default 60; effective lifetime is at least `retired_job_max_age_secs`, subject to count/byte budgets |
 | `runtime.max_retained_transaction_bytes` | Transaction byte budget for retained templates; active job is never reclaimed (default 64 MiB) |
 | `runtime.data_dir` | Persistent root for pending/failed blocks and P2P peer state files (default `data/`) |
 | `api.*` | Dashboard bind / enable; `p2p_fast_peer_uuid` enables peer management; bind to loopback unless protected by a trusted VPN or HTTPS reverse proxy |
 
 Work-token memory is bounded per connection: at most 256 active public-job
 assignments and 256 retired-token lookups are retained, and old epochs are
-pruned as template retention advances. A VarDiff decision remains pending until
+pruned as template retention advances. Before issuing another job, assignments
+for templates no longer retained are also removed, even when an older candidate
+still pins the minimum epoch. A VarDiff decision remains pending until
 the next public template atomically carries `mining.set_difficulty` and the job
 registered at that target. If a public job cannot register an assignment, that
 miner session is disconnected instead of evicting already advertised work. With
@@ -274,8 +277,10 @@ check the BIP141 commitment. Bitcoin Core handles script and UTXO validation.
 Before applying a lower or competing tip, the gateway checks the template's
 height and previous hash against one Core chain snapshot. During a quiet
 longpoll, the monitor uses `getbestblockhash` to renew RPC grace when Core's tip
-matches the latest full template or the active P2P job. The monitor only probes
-the tip. Fast work remains active while the tip is healthy until Longpoll, ZMQ,
+matches the latest full template or the active P2P job. A mismatching tip does
+not renew old work and immediately requests a direct GBT through the existing
+single-worker refresh path. Unconfirmed P2P-fast work may still lead Core when
+Core reports the authoritative parent. Fast work remains active in that case until Longpoll, ZMQ,
 or another authoritative GBT replaces it. Longpoll and ZMQ drive full template
 updates and recovery, with a direct GBT retry on longpoll failure. When the RPC
 deadline expires the gateway stops issuing work, reports HTTP 503 on `/readyz`,
@@ -284,19 +289,28 @@ template restores work. Miners with a backup pool can then fail over. Candidates
 already queued for submission continue to be processed.
 After P2P publishes clean work, a GBT on the previous Core tip can advance the
 Longpoll cursor while miners wait for confirmation. It cannot replace the fast
-job while RPC remains healthy. RPC outage grace applies only to RPC failures.
-When that grace expires, miners are disconnected. After RPC recovers, the first
-Core-verified authoritative GBT replaces work with a clean job, including when
+job while matching tip probes keep the RPC lease valid. Failed or mismatching
+probes do not renew that lease. When it expires, miners are disconnected. After
+RPC recovers, the first Core-verified authoritative GBT replaces work with a clean job, including when
 Core still reports the previous tip. Already queued block candidates continue
 through the durable submission retry path.
 With P2P disabled, ZMQ and Longpoll race to publish the new tip's clean job.
 During normal operation, an authoritative GBT on the same parent takes over
 with `clean_jobs=false` if the miner already received the P2P clean job. The
 gateway continues to accept ordinary shares and block candidates for the previous
-fast job while it remains in the regular job cache. `stratum.late_share_grace_ms`
-and `runtime.retired_job_max_age_secs` apply after a job is retired by a clean update.
-If a same-parent replacement carries `clean_jobs=true`, late-share grace begins
-when the clean broadcast completes.
+fast job while it remains in the regular job cache. All clean-retired jobs,
+including full GBT jobs, become block-only when ordinary-share grace ends.
+Ordinary shares stop at the earlier of clean delivery plus
+`stratum.late_share_grace_ms` or retirement plus `runtime.retired_job_max_age_secs`.
+Candidates remain usable until retirement plus the greater of
+`runtime.block_candidate_retention_secs` and `runtime.retired_job_max_age_secs`.
+Later clean jobs and repeated delivery completions cannot extend that deadline.
+The job-count and transaction-byte budgets may evict an older candidate earlier.
+During tip mismatch or RPC suspension, known retained jobs accept network-target
+candidates only; unknown, expired, or evicted jobs stay unavailable. RPC lease
+expiry still disconnects miners for failover, so this does not preserve an old
+session across reconnects. Already admitted candidates remain owned by the
+durable submit queue independently of template retention.
 If an RPC outage exceeds its grace, the first verified authoritative GBT publishes
 a clean job, including when Core returns on the previous tip. Disconnected miners
 can reconnect, subscribe, and authorize to receive that job. During grace, fast
@@ -328,6 +342,7 @@ later announcements of an already active tip do not create another job.
 | `duplicate` | Core already knows the block. Chain membership is checked separately. |
 | `prev-blk-not-found` | Retry on an authoritative chain update or the backoff timer, whichever comes first. |
 | `inconclusive` / `duplicate-inconclusive` | Uncertain; persist candidate and retry; never archive as a consensus rejection |
+| `time-too-new` | Persist the original candidate and retry with the existing backoff until accepted or permanently rejected; do not change its timestamp or archive it for this temporary refusal. |
 | Missing, mismatched or non-string request ID, duplicate JSON fields, or blank result string | Treat the response as invalid and retry, even if it appears to report success. |
 | Other nonblank string with a matching ID | Rejected. Archive hex under `failed-blocks/`. |
 | RPC / network error or invalid response | Keep the recovery file and retry independently with backoff. |

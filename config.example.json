@@ -49,6 +49,7 @@
     "keep_old_jobs": 3,
     "max_retired_jobs": 8,
     "retired_job_max_age_secs": 15,
+    "block_candidate_retention_secs": 60,
     "max_retained_transaction_bytes": 67108864,
     "data_dir": "data"
   },

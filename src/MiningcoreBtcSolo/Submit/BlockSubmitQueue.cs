@@ -365,7 +365,8 @@ public sealed class BlockSubmitQueue
                         "block not persisted and Core has not accepted it", failure));
 
                 var missingParent = IsMissingParentResult(result);
-                if (failure == null && !missingParent && !IsInconclusiveResult(result))
+                var timeTooNew = string.Equals(result, "time-too-new", StringComparison.OrdinalIgnoreCase);
+                if (failure == null && !missingParent && !timeTooNew && !IsInconclusiveResult(result))
                 {
                     _metrics.RecordBlock(pending.Height, pending.Hash, "rejected");
                     SoloLog.Alert("submitblock rejected", ("hash", pending.Hash), ("reason", result));
@@ -380,6 +381,8 @@ public sealed class BlockSubmitQueue
                 }
                 if (missingParent)
                     SoloLog.Warn("submitblock waiting for parent block", ("hash", pending.Hash));
+                if (timeTooNew)
+                    SoloLog.Warn("submitblock waiting for block timestamp", ("hash", pending.Hash));
 
                 first = false;
                 var delay = ++attempt < _attemptDelaysMs.Length ? _attemptDelaysMs[attempt] : _delayedRetryDelayMs;

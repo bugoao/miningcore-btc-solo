@@ -18,6 +18,8 @@ internal static class ChainRecoveryChecks
         CheckConfigBounds();
         await Task.WhenAll(CheckRollbackAsync(), CheckOutageAsync(), CheckFastJobPersistsUntilCoreUpdateAsync(), CheckQuietLongpollAsync(),
             CheckLateTemplateAfterTipChangeAsync(), CheckFastSharesWaitForGbtAsync(),
+            test_tip_probe_when_longpoll_is_held_restores_current_work(),
+            test_tip_probe_when_gbt_is_stale_expires_lease_then_recovers(),
             CheckRpcExpiryDisconnectsMinersAsync(), CheckDelayedLongpollAfterTipChangeAsync(),
             CheckRpcExpiryDuringHeldLongpollDisconnectsMinersAsync(), CheckFastSharesAfterSameParentGbtAsync(),
             CheckFastJobDoesNotExpireBeforeAuthorityAsync(), CheckFastCandidateRetriesAfterRpcRecoveryAsync(),
@@ -114,7 +116,9 @@ internal static class ChainRecoveryChecks
             var recovery = engine.RefreshDirectAsync(TemplateSource.ZmqHashblock, cts.Token);
             var releaseNew = await replacement.WaitAsync(cts.Token);
             if (node.Metrics.LastRefreshOk || !engine.MiningSuspended || engine.TryUseActiveMiningJob(_ => { }) ||
-                engine.FindJob(original.JobKey).Status != JobLookupStatus.Expired)
+                engine.TryUseAuthoritativeJob(_ => { }) ||
+                engine.FindJob(original.JobKey).Status != JobLookupStatus.BlockOnly ||
+                engine.FindJob(original.JobId).Status != JobLookupStatus.BlockOnly)
                 throw new InvalidOperationException("late GBT resumed stale work after a verified tip change");
             if (!stopped)
                 throw new InvalidOperationException("tip mismatch left the old job available during the outage grace period");
@@ -153,6 +157,80 @@ internal static class ChainRecoveryChecks
         finally { cts.Cancel(); }
     }
 
+    private static async Task test_tip_probe_when_longpoll_is_held_restores_current_work()
+    {
+        await using var node = new TestNode(grace: 1);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        Action? release = null;
+        try
+        {
+            await node.Engine.StartAsync(cts.Token);
+            await AssertNotifyAsync(node.Engine, node.Height, node.Parent);
+            var original = node.Engine.ActiveMiningJob;
+            var requested = node.HoldNextTemplateAsync();
+            node.Height++;
+            node.Parent = new string('b', 64);
+
+            // A quiet longpoll never returns in this fixture. The three-second
+            // deadline also excludes the independent six-second startup catch-up.
+            try { release = await requested.WaitAsync(TimeSpan.FromSeconds(3), cts.Token); }
+            catch (TimeoutException ex)
+            {
+                throw new InvalidOperationException("tip mismatch did not request a direct GBT before startup catch-up", ex);
+            }
+            if (!node.Engine.MiningSuspended || node.Metrics.LastRefreshOk ||
+                node.Engine.TryUseActiveMiningJob(_ => { }) || node.Engine.TryUseAuthoritativeJob(_ => { }) ||
+                node.Engine.FindJob(original.JobKey).Status != JobLookupStatus.BlockOnly ||
+                node.Engine.FindJob(original.JobId).Status != JobLookupStatus.BlockOnly)
+                throw new InvalidOperationException("tip mismatch did not suspend ordinary work while retaining block candidates");
+
+            release();
+            release = null;
+            await AssertNotifyAsync(node.Engine, node.Height, node.Parent);
+            if (node.Engine.MiningSuspended || !node.Metrics.LastRefreshOk || node.DirectGbtRequests != 2)
+                throw new InvalidOperationException("tip probe did not restore current work with one direct refresh");
+            Console.WriteLine("PASS held longpoll tip mismatch triggers one direct GBT and restores clean current work");
+        }
+        finally
+        {
+            try { release?.Invoke(); }
+            finally { cts.Cancel(); }
+        }
+    }
+
+    private static async Task test_tip_probe_when_gbt_is_stale_expires_lease_then_recovers()
+    {
+        await using var node = new TestNode(grace: 1);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        try
+        {
+            await node.Engine.StartAsync(cts.Token);
+            await AssertNotifyAsync(node.Engine, node.Height, node.Parent);
+            var original = node.Engine.ActiveMiningJob;
+            var currentParent = new string('b', 64);
+            node.ReportedTip = currentParent;
+
+            // The tip probe remains healthy, but GBT still returns the previous
+            // parent. Repeated mismatches must not renew that old work indefinitely.
+            await Task.Delay(1800, cts.Token);
+            while (node.Probes < 3)
+                await Task.Delay(10, cts.Token);
+            if (!node.Engine.RpcWorkExpired || !node.Engine.MiningSuspended || node.Metrics.LastRefreshOk ||
+                !ReferenceEquals(original, node.Engine.ActiveMiningJob) ||
+                node.Engine.TryUseActiveMiningJob(_ => { }) || node.Engine.TryUseAuthoritativeJob(_ => { }) ||
+                node.Engine.FindJob(original.JobKey).Status != JobLookupStatus.BlockOnly ||
+                node.Engine.FindJob(original.JobId).Status != JobLookupStatus.BlockOnly)
+                throw new InvalidOperationException("healthy mismatching tip probes renewed stale work or discarded retained candidates");
+
+            node.Parent = currentParent;
+            await AssertNotifyAsync(node.Engine, node.Height, node.Parent);
+            if (node.Engine.MiningSuspended || !node.Metrics.LastRefreshOk || node.DirectGbtRequests < 2)
+                throw new InvalidOperationException("tip probe did not automatically recover after GBT caught up");
+            Console.WriteLine("PASS mismatching healthy tip cannot renew stale GBT lease and recovers automatically when GBT catches up");
+        }
+        finally { cts.Cancel(); }
+    }
+
     private static void CheckConfigBounds()
     {
         var payout = new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Network.RegTest).ToString();
@@ -171,6 +249,20 @@ internal static class ChainRecoveryChecks
         cfg.Validate();
         cfg.Runtime.RpcOutageGraceSecs = 120;
         cfg.Validate();
+        foreach (var retention in new[] { 0, 301 })
+        {
+            cfg.Runtime.BlockCandidateRetentionSecs = retention;
+            try { cfg.Validate(); }
+            catch (InvalidOperationException ex) when (ex.Message.StartsWith("runtime.block_candidate_retention_secs", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            throw new InvalidOperationException($"invalid block candidate retention {retention} was accepted");
+        }
+        cfg.Runtime.BlockCandidateRetentionSecs = 1;
+        cfg.Validate();
+        cfg.Runtime.BlockCandidateRetentionSecs = 300;
+        cfg.Validate();
     }
 
     private static async Task CheckOutageAsync()
@@ -187,9 +279,9 @@ internal static class ChainRecoveryChecks
             throw new InvalidOperationException("short outage prematurely suspended work");
         await Task.Delay(1200);
         if (engine.TryUseActiveMiningJob(_ => { }) || engine.TryUseAuthoritativeJob(_ => { }) ||
-            engine.FindJob(original.JobKey).Status != JobLookupStatus.Expired ||
-            engine.FindJob(original.JobId).Status != JobLookupStatus.Expired)
-            throw new InvalidOperationException("offline gateway still offers expired work");
+            engine.FindJob(original.JobKey).Status != JobLookupStatus.BlockOnly ||
+            engine.FindJob(original.JobId).Status != JobLookupStatus.BlockOnly)
+            throw new InvalidOperationException("offline gateway advertises ordinary work or discarded retained block candidates");
         node.Offline = false;
         node.ReportedTip = new string('d', 64);
         try { await node.RefreshAsync(); }

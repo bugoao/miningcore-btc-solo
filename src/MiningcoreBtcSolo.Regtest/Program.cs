@@ -83,6 +83,7 @@ if (mode == "shutdown")
 if (mode == "safety")
 {
     await ClockRetirementChecks.RunAsync();
+    await CandidateSubmissionChecks.RunAsync();
     await RunSafetyRegressionChecksAsync();
     return;
 }
@@ -2789,6 +2790,7 @@ static async Task RunSafetyRegressionChecksAsync()
 {
     await P2pMessageReadChecks.RunAsync();
     SerializationChecks.RunConfigurationChecks();
+    SerializationChecks.RunCommitmentConfigurationChecks();
     await RpcTimeoutChecks.RunAsync();
     await BlockHistoryChecks.RunAsync();
     await ChainRecoveryChecks.RunAsync();
@@ -2822,6 +2824,7 @@ static async Task RunSafetyRegressionChecksAsync()
     await RunSubmitBlockContentChecksAsync();
     await Task.WhenAll(RunSubmitReplyCheckAsync(false), RunSubmitReplyCheckAsync(true), RunPendingHookCheckAsync());
     await RunInconclusiveRetryCheckAsync();
+    await TimeTooNewSubmissionChecks.RunAsync();
     await RunMissingParentRetryCheckAsync();
     RunDuplicateShareChecks();
     await RunServiceSupervisorChecksAsync();
@@ -4680,12 +4683,12 @@ static async Task RunCleanJobDispatchOrderingCheckAsync()
         if (engine.FindJob(oldJob.JobId).Status != JobLookupStatus.RetiredWithinGrace)
             throw new InvalidOperationException("old work was not retained pending clean write completion");
         engine.MarkCleanBroadcastComplete(replacement.Epoch, DateTimeOffset.UtcNow);
-        if (engine.FindJob(oldJob.JobId).Status != JobLookupStatus.Expired ||
+        if (engine.FindJob(oldJob.JobId).Status != JobLookupStatus.BlockOnly ||
             engine.FindJob(replacement.JobId).Job == null)
-            throw new InvalidOperationException("old work was not reclaimed after clean write completion");
+            throw new InvalidOperationException("clean write completion discarded an old candidate or kept ordinary shares");
 
         // If a same-tip update supersedes a pending clean notification, the merged
-        // notification must carry clean=true and cleanup must retain only the latest job.
+        // notification must carry clean=true and cleanup must retain older candidates only.
         var superseding = new JobTemplate { Ready = true, JobId = "clean-order-latest" };
         var coalesced = new JobTemplate { Ready = true, JobId = "clean-order-coalesced" };
         Publish(superseding, clean: true);
@@ -4702,8 +4705,8 @@ static async Task RunCleanJobDispatchOrderingCheckAsync()
         });
 
         engine.MarkCleanBroadcastComplete(coalesced.Epoch, DateTimeOffset.UtcNow);
-        if (engine.FindJob(replacement.JobId).Status != JobLookupStatus.Expired ||
-            engine.FindJob(superseding.JobId).Status != JobLookupStatus.Expired ||
+        if (engine.FindJob(replacement.JobId).Status != JobLookupStatus.BlockOnly ||
+            engine.FindJob(superseding.JobId).Status != JobLookupStatus.BlockOnly ||
             engine.FindJob(coalesced.JobId).Job == null)
             throw new InvalidOperationException("coalesced clean cleanup retained the wrong jobs");
     }
@@ -5476,18 +5479,32 @@ static void RunJobLookupSnapshotPublicationCheck()
 
         var completedAt = DateTimeOffset.UtcNow;
         engine.MarkCleanBroadcastComplete(second.Epoch, completedAt);
+        var afterShareGrace = engine.JobLookupSnapshotPublicationCount;
+        if (afterShareGrace != afterCleanPublish + 1 ||
+            engine.FindJob(first.JobKey).Status != JobLookupStatus.BlockOnly ||
+            engine.FindJob(second.JobKey).Status != JobLookupStatus.Available)
+            throw new InvalidOperationException("clean completion did not publish candidate-only lookup state");
+
+        for (var i = 0; i < 8; i++)
+            engine.ReclaimRetiredJobs(completedAt);
+        if (engine.JobLookupSnapshotPublicationCount != afterShareGrace)
+            throw new InvalidOperationException("unchanged candidate retention republished the lookup snapshot");
+
+        var candidateExpiredAt = completedAt.AddSeconds(
+            Math.Max(cfg.Runtime.BlockCandidateRetentionSecs, cfg.Runtime.RetiredJobMaxAgeSecs) + 1);
+        engine.ReclaimRetiredJobs(candidateExpiredAt);
         var afterRetiredReclaim = engine.JobLookupSnapshotPublicationCount;
-        if (afterRetiredReclaim != afterCleanPublish + 1 ||
+        if (afterRetiredReclaim != afterShareGrace + 1 ||
             engine.FindJob(first.JobKey).Status != JobLookupStatus.Expired ||
             engine.FindJob(second.JobKey).Status != JobLookupStatus.Available)
             throw new InvalidOperationException("retired job reclaim did not publish its lookup tombstone");
 
         for (var i = 0; i < 8; i++)
-            engine.ReclaimRetiredJobs(completedAt);
+            engine.ReclaimRetiredJobs(candidateExpiredAt);
         if (engine.JobLookupSnapshotPublicationCount != afterRetiredReclaim)
             throw new InvalidOperationException("stable tombstones caused redundant lookup publications");
 
-        var afterTombstoneExpiry = completedAt.AddSeconds(6);
+        var afterTombstoneExpiry = candidateExpiredAt.AddSeconds(6);
         engine.ReclaimRetiredJobs(afterTombstoneExpiry);
         var afterTombstoneReclaim = engine.JobLookupSnapshotPublicationCount;
         if (afterTombstoneReclaim != afterRetiredReclaim + 1 ||
@@ -5864,16 +5881,18 @@ static async Task RunCrossSourceCleanLifecycleCheckAsync()
 
         // A newer actually-written epoch satisfies all earlier clean barriers.
         engine.MarkCleanBroadcastComplete(nextNotify.Epoch, DateTimeOffset.UtcNow);
-        foreach (var expiredId in new[] { longpoll.JobId, zmqFull.JobId })
+        foreach (var retainedId in new[] { longpoll.JobId, zmqFull.JobId })
         {
-            if (engine.FindJob(expiredId).Status != JobLookupStatus.Expired)
-                throw new InvalidOperationException($"cross-source retired job was not reclaimed: {expiredId}");
+            if (engine.FindJob(retainedId).Status != JobLookupStatus.BlockOnly)
+                throw new InvalidOperationException($"cross-source candidate was not retained after share grace: {retainedId}");
         }
         if (engine.FindJob(p2pFast.JobId).Status != JobLookupStatus.BlockOnly)
             throw new InvalidOperationException("clean barrier discarded a retained fast block candidate");
-        engine.ReclaimRetiredJobs(DateTimeOffset.UtcNow.AddSeconds(cfg.Runtime.RetiredJobMaxAgeSecs + 1));
-        if (engine.FindJob(p2pFast.JobId).Status != JobLookupStatus.Expired)
-            throw new InvalidOperationException("retired fast candidate exceeded its retention limit");
+        engine.ReclaimRetiredJobs(DateTimeOffset.UtcNow.AddSeconds(
+            Math.Max(cfg.Runtime.BlockCandidateRetentionSecs, cfg.Runtime.RetiredJobMaxAgeSecs) + 1));
+        foreach (var expiredId in new[] { longpoll.JobId, p2pFast.JobId, zmqFull.JobId })
+            if (engine.FindJob(expiredId).Status != JobLookupStatus.Expired)
+                throw new InvalidOperationException($"retired candidate exceeded its retention limit: {expiredId}");
         if (engine.FindJob(nextLongpoll.JobId).Status != JobLookupStatus.Available)
             throw new InvalidOperationException("latest longpoll job was reclaimed by an older clean barrier");
     }

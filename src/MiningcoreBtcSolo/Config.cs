@@ -80,6 +80,8 @@ public sealed class AppConfig
 
         // Fixed coinbase destination - fail fast if address/network mismatch.
         _ = BitcoinAddress.Create(Coinbase.Address, Network);
+        if (!Coinbase.SegwitCommitment)
+            throw new InvalidOperationException("coinbase.segwit_commitment must be true; disabling witness commitments is unsupported");
 
         if (Stratum.Extranonce1Size is < 1 or > 4)
             throw new InvalidOperationException("stratum.extranonce1_size must be 1..4");
@@ -109,6 +111,8 @@ public sealed class AppConfig
             throw new InvalidOperationException("runtime.max_retired_jobs must be 1..64");
         if (Runtime.RetiredJobMaxAgeSecs is < 1 or > 300)
             throw new InvalidOperationException("runtime.retired_job_max_age_secs must be 1..300");
+        if (Runtime.BlockCandidateRetentionSecs is < 1 or > 300)
+            throw new InvalidOperationException("runtime.block_candidate_retention_secs must be 1..300");
         if (Runtime.MaxRetainedTransactionBytes is < 0 or > 16L * 1024 * 1024 * 1024)
             throw new InvalidOperationException("runtime.max_retained_transaction_bytes must be 0..17179869184");
         if (!string.IsNullOrWhiteSpace(Api.P2pFastPeerUuid) &&
@@ -195,6 +199,7 @@ public sealed class CoinbaseConfig
 {
     [JsonPropertyName("address")] public string Address { get; set; } = "";
     [JsonPropertyName("message")] public string Message { get; set; } = "mcore-solo";
+    /// <summary>Required for SegWit-aware GBT; disabling witness commitments is unsupported.</summary>
     [JsonPropertyName("segwit_commitment")] public bool SegwitCommitment { get; set; } = true;
 }
 
@@ -239,8 +244,11 @@ public sealed class RuntimeConfig
     /// <summary>Hard memory bound for clean-retired templates awaiting safe reclamation.</summary>
     [JsonPropertyName("max_retired_jobs")] public int MaxRetiredJobs { get; set; } = 8;
 
-    /// <summary>Hard safety age for retired full templates if a delivery barrier is lost.</summary>
+    /// <summary>Hard limit on ordinary shares after retirement, even if clean delivery is lost.</summary>
     [JsonPropertyName("retired_job_max_age_secs")] public int RetiredJobMaxAgeSecs { get; set; } = 15;
+
+    /// <summary>Retired candidate lifetime (at least the ordinary-share hard age), subject to memory budgets.</summary>
+    [JsonPropertyName("block_candidate_retention_secs")] public int BlockCandidateRetentionSecs { get; set; } = 60;
 
     /// <summary>Byte budget for retained transaction payloads; the active job is always retained.</summary>
     [JsonPropertyName("max_retained_transaction_bytes")]
