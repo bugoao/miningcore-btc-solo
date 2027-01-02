@@ -55,6 +55,7 @@ try
 {
     await submitQueue.StartAsync(cts.Token);
     await engine.StartAsync(cts.Token);
+    tasks.Add(engine.Completion);
     tasks.Add(stratum.RunAsync(cts.Token));
     if (p2pFast.IsEnabled)
         tasks.Add(p2pFast.RunAsync(cts.Token));
@@ -93,6 +94,18 @@ finally
     {
         SoloLog.Alert("submit queue graceful shutdown failed", ("error", ex.Message));
         Environment.ExitCode = 1;
+    }
+    finally
+    {
+        try
+        {
+            await engine.StopAsync();
+        }
+        catch (Exception ex)
+        {
+            SoloLog.Error("template engine shutdown failed", ("error", ex.Message));
+            Environment.ExitCode = 1;
+        }
     }
 }
 

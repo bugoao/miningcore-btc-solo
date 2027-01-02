@@ -22,6 +22,8 @@ public sealed class TemplateEngine
     public event Action<string>? P2pFastBlockPublished;
 
     private readonly AppConfig _cfg;
+    private readonly TimeProvider _timeProvider;
+    private readonly long _retirementTimestampOrigin;
     private readonly BitcoinRpcClient _rpc;
     private readonly JobBuilder _builder;
     private readonly MetricsStore _metrics;
@@ -35,16 +37,23 @@ public sealed class TemplateEngine
     private TemplateSource _directPendingSource;
     private TaskCompletionSource? _directCurrentCompletion;
     private TaskCompletionSource? _directPendingCompletion;
-    private CancellationToken _lifetimeToken;
-    private bool _hasLifetimeToken;
+    private readonly CancellationTokenSource _lifetimeCts = new();
+    private readonly CancellationToken _lifetimeToken;
+    private CancellationTokenRegistration _lifetimeRegistration;
+    private Task? _startupTask;
+    private Task[] _backgroundTasks = [];
+    private Task _backgroundCompletion = Task.CompletedTask;
+    private Task _directWorkersCompletion = Task.CompletedTask;
+    private Task? _stopTask;
+    private bool _stopping;
     // Protects latest-state notification coalescing. It is never held while fan-out
     // or socket I/O runs, so P2P-fast/ZMQ/longpoll publication cannot be stalled by a miner.
     private readonly object _publicationLock = new();
     private readonly object _jobLock = new();
     private readonly List<JobRegistration> _jobs = new();
     private readonly Dictionary<ulong, JobRegistration> _jobsByKey = new();
-    private readonly Dictionary<string, DateTimeOffset> _expiredJobIds = new(StringComparer.Ordinal);
-    private readonly Dictionary<ulong, DateTimeOffset> _expiredJobKeys = new();
+    private readonly Dictionary<string, JobRetentionTime> _expiredJobIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<ulong, JobRetentionTime> _expiredJobKeys = new();
     private long _retainedTransactionBytes;
     private JobLookupSnapshot _jobLookupSnapshot = JobLookupSnapshot.Empty;
     private long _jobLookupSnapshotPublicationCount;
@@ -82,7 +91,16 @@ public sealed class TemplateEngine
     private JobNotify? _pendingNotify;
 
     public TemplateEngine(AppConfig cfg, BitcoinRpcClient rpc, MetricsStore metrics, BlockSubmitQueue submitQueue)
+        : this(cfg, rpc, metrics, submitQueue, TimeProvider.System)
     {
+    }
+
+    internal TemplateEngine(AppConfig cfg, BitcoinRpcClient rpc, MetricsStore metrics, BlockSubmitQueue submitQueue, TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        _timeProvider = timeProvider;
+        _retirementTimestampOrigin = timeProvider.GetTimestamp();
+        _lifetimeToken = _lifetimeCts.Token;
         _cfg = cfg;
         _rpc = rpc;
         _metrics = metrics;
@@ -156,7 +174,7 @@ public sealed class TemplateEngine
             return new JobLookupResult(JobLookupStatus.Expired, null);
         lock (_jobLock)
         {
-            var now = DateTimeOffset.UtcNow;
+            var now = RetirementNowTicks;
             JobRegistration? registration = null;
             for (var i = 0; i < _jobs.Count; i++)
             {
@@ -169,12 +187,12 @@ public sealed class TemplateEngine
             if (registration != null)
             {
                 return LookupRetainedJob(registration.Job, registration.RetiredByEpoch.HasValue,
-                    registration.FastBlockCandidateUntil, registration.FastShareGraceUntil, now);
+                    registration.FastBlockCandidateDeadline?.Timestamp, registration.FastShareGraceDeadline?.Timestamp, now);
             }
 
             if (_expiredJobIds.TryGetValue(jobId, out var tombstoneUntil))
             {
-                if (tombstoneUntil > now)
+                if (tombstoneUntil.Timestamp > now)
                     return new JobLookupResult(JobLookupStatus.Expired, null);
                 _expiredJobIds.Remove(jobId);
             }
@@ -194,11 +212,11 @@ public sealed class TemplateEngine
         foreach (var entry in snapshot.Jobs)
         {
             if (entry.JobKey == jobKey)
-                return LookupRetainedJob(entry.Job, entry.Retired, entry.BlockCandidateUntil,
-                    entry.ShareGraceUntil, entry.BlockCandidateUntil.HasValue ? DateTimeOffset.UtcNow : default);
+                return LookupRetainedJob(entry.Job, entry.Retired, entry.BlockCandidateDeadline,
+                    entry.ShareGraceDeadline, entry.BlockCandidateDeadline.HasValue ? RetirementNowTicks : default);
         }
 
-        var now = DateTimeOffset.UtcNow;
+        var now = RetirementNowTicks;
         foreach (var tombstone in snapshot.Expired)
         {
             if (tombstone.JobKey == jobKey && tombstone.ExpiresAt > now)
@@ -209,7 +227,7 @@ public sealed class TemplateEngine
     }
 
     private static JobLookupResult LookupRetainedJob(JobTemplate job, bool retired,
-        DateTimeOffset? blockCandidateUntil, DateTimeOffset? shareGraceUntil, DateTimeOffset now)
+        long? blockCandidateUntil, long? shareGraceUntil, long now)
     {
         if (blockCandidateUntil.HasValue)
         {
@@ -226,7 +244,13 @@ public sealed class TemplateEngine
     /// live-client snapshot. Actual reclamation remains delayed for in-flight shares.
     /// A later epoch safely satisfies an earlier barrier after latest-wins coalescing.
     /// </summary>
-    public void MarkCleanBroadcastComplete(long epoch, DateTimeOffset completedAt)
+    public void MarkCleanBroadcastComplete(long epoch, DateTimeOffset completedAt) =>
+        MarkCleanBroadcastCompleteAt(epoch, RetentionTimeAt(completedAt), useUtc: true);
+
+    internal void MarkCleanBroadcastComplete(long epoch) =>
+        MarkCleanBroadcastCompleteAt(epoch, RetentionNow);
+
+    private void MarkCleanBroadcastCompleteAt(long epoch, JobRetentionTime completedAt, bool useUtc = false)
     {
         lock (_jobLock)
         {
@@ -234,28 +258,45 @@ public sealed class TemplateEngine
             foreach (var entry in _jobs)
             {
                 if (entry.RetiredByEpoch.HasValue && entry.RetiredByEpoch.Value <= epoch &&
-                    !entry.BroadcastCompletedAt.HasValue)
+                    !entry.BroadcastCompletedTimestamp.HasValue)
                 {
-                    entry.BroadcastCompletedAt = completedAt;
-                    if (entry.FastBlockCandidateUntil.HasValue && !entry.FastShareGraceUntil.HasValue)
+                    entry.BroadcastCompletedTimestamp = completedAt;
+                    if (entry.FastBlockCandidateDeadline.HasValue && !entry.FastShareGraceDeadline.HasValue)
                     {
-                        entry.FastShareGraceUntil = completedAt.AddMilliseconds(_cfg.Stratum.LateShareGraceMs);
+                        entry.FastShareGraceDeadline = completedAt.Add(TimeSpan.FromMilliseconds(_cfg.Stratum.LateShareGraceMs));
                         lookupChanged = true;
                     }
                 }
             }
-            if (ReclaimJobsLocked(completedAt) || lookupChanged)
+            if (ReclaimJobsLocked(completedAt, useUtc) || lookupChanged)
                 PublishJobLookupSnapshotLocked();
         }
     }
 
-    public void ReclaimRetiredJobs(DateTimeOffset now)
+    public void ReclaimRetiredJobs(DateTimeOffset now) =>
+        ReclaimRetiredJobsAt(RetentionTimeAt(now), useUtc: true);
+
+    internal void ReclaimRetiredJobs() => ReclaimRetiredJobsAt(RetentionNow);
+
+    private void ReclaimRetiredJobsAt(JobRetentionTime now, bool useUtc = false)
     {
         lock (_jobLock)
         {
-            if (ReclaimJobsLocked(now))
+            if (ReclaimJobsLocked(now, useUtc))
                 PublishJobLookupSnapshotLocked();
         }
+    }
+
+    // Production decisions use elapsed TimeSpan ticks from this engine's origin.
+    private long RetirementNowTicks => _timeProvider.GetElapsedTime(_retirementTimestampOrigin).Ticks;
+    private JobRetentionTime RetentionNow => new(RetirementNowTicks, _timeProvider.GetUtcNow());
+
+    // Translate an explicitly dated completion only when the event is first
+    // stored. Repeated calls compare its saved UTC shadow, never remap the event.
+    private JobRetentionTime RetentionTimeAt(DateTimeOffset utc)
+    {
+        var now = RetentionNow;
+        return new JobRetentionTime(now.Timestamp + (utc - now.Utc).Ticks, utc);
     }
 
     internal long JobLookupSnapshotPublicationCount =>
@@ -274,19 +315,117 @@ public sealed class TemplateEngine
 
     internal void ExitPublicationForTest() => _refreshSem.Release();
 
-    public async Task StartAsync(CancellationToken ct)
+    public Task StartAsync(CancellationToken ct)
     {
+        if (ct.IsCancellationRequested)
+            return Task.FromCanceled(ct);
         lock (_directRefreshLock)
         {
-            _lifetimeToken = ct;
-            _hasLifetimeToken = true;
+            if (_lifetimeToken.IsCancellationRequested)
+                return Task.FromCanceled(_lifetimeToken);
+            if (_startupTask != null)
+                return ct.CanBeCanceled ? _startupTask.WaitAsync(ct) : _startupTask;
+
+            _lifetimeRegistration = ct.Register(
+                static state => ((CancellationTokenSource)state!).Cancel(), _lifetimeCts);
+            return _startupTask = StartCoreAsync();
         }
-        await RefreshDirectAsync(TemplateSource.Startup, ct);
-        _ = Task.Run(() => LongpollLoop(ct), ct);
-        _ = Task.Run(() => StartupCatchupAsync(ct), ct);
-        _ = Task.Run(() => MonitorCoreTipAsync(ct), ct);
-        if (_cfg.Bitcoind.ZmqBlockUrls.Count > 0)
-            _ = Task.Run(() => ZmqLoop(ct), ct);
+    }
+
+    private async Task StartCoreAsync()
+    {
+        await RefreshDirectAsync(TemplateSource.Startup, _lifetimeToken).ConfigureAwait(false);
+        lock (_directRefreshLock)
+        {
+            _lifetimeToken.ThrowIfCancellationRequested();
+            var longpoll = Task.Run(() => LongpollLoop(_lifetimeToken), _lifetimeToken);
+            var tipMonitor = Task.Run(() => MonitorCoreTipAsync(_lifetimeToken), _lifetimeToken);
+            var catchup = Task.Run(() => StartupCatchupAsync(_lifetimeToken), _lifetimeToken);
+            if (_cfg.Bitcoind.ZmqBlockUrls.Count > 0)
+            {
+                var zmq = Task.Run(() => ZmqLoop(_lifetimeToken), _lifetimeToken);
+                _backgroundTasks = [longpoll, tipMonitor, catchup, zmq];
+                _backgroundCompletion = WatchBackgroundAsync([longpoll, tipMonitor, zmq]);
+            }
+            else
+            {
+                _backgroundTasks = [longpoll, tipMonitor, catchup];
+                _backgroundCompletion = WatchBackgroundAsync([longpoll, tipMonitor]);
+            }
+        }
+    }
+
+    // Only permanent loops participate in service supervision. Startup catch-up
+    // normally completes after one refresh, but shutdown still joins it.
+    internal Task Completion
+    {
+        get { lock (_directRefreshLock) return _backgroundCompletion; }
+    }
+
+    private async Task WatchBackgroundAsync(Task[] tasks)
+    {
+        var completed = await Task.WhenAny(tasks).ConfigureAwait(false);
+        if (_lifetimeToken.IsCancellationRequested)
+            return;
+        await completed.ConfigureAwait(false);
+        throw new InvalidOperationException("A template background service stopped unexpectedly");
+    }
+
+    internal Task StopAsync()
+    {
+        lock (_directRefreshLock)
+            return _stopTask ??= StopCoreAsync();
+    }
+
+    private async Task StopCoreAsync()
+    {
+        // Close refresh admission before cancellation or taking worker snapshots.
+        // StartAsync and direct-worker registration use this same lock.
+        _stopping = true;
+        _lifetimeCts.Cancel();
+        var startup = _startupTask ?? Task.CompletedTask;
+        var directWorkers = _directWorkersCompletion;
+        try
+        {
+            await Task.WhenAll(JoinBackgroundAfterStartupAsync(startup), directWorkers).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
+        {
+            // Cancellation is the normal completion of owned background work.
+        }
+        finally
+        {
+            try
+            {
+                // All template producers have stopped, so no later publication can
+                // replace the dashboard RPC task after this final snapshot.
+                Task? networkHashrate;
+                lock (_networkHashrateLock)
+                    networkHashrate = _networkHashrateTask;
+                if (networkHashrate != null)
+                    await networkHashrate.ConfigureAwait(false);
+            }
+            finally
+            {
+                _lifetimeRegistration.Dispose();
+                _lifetimeCts.Dispose();
+            }
+        }
+    }
+
+    private async Task JoinBackgroundAfterStartupAsync(Task startup)
+    {
+        try
+        {
+            await startup.ConfigureAwait(false);
+        }
+        finally
+        {
+            Task[] tasks;
+            lock (_directRefreshLock)
+                tasks = [.. _backgroundTasks, _backgroundCompletion];
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -651,14 +790,24 @@ public sealed class TemplateEngine
         Task completion;
         CancellationToken workerToken = CancellationToken.None;
         var startWorker = false;
+        TaskCompletionSource? workerCompletion = null;
         lock (_directRefreshLock)
         {
+            _lifetimeToken.ThrowIfCancellationRequested();
+            if (_stopping)
+                throw new OperationCanceledException(_lifetimeToken);
             if (!_directRefreshRunning)
             {
                 _directRefreshRunning = true;
                 _directCurrentSource = source;
                 _directCurrentCompletion = NewDirectRefreshCompletion();
-                workerToken = _hasLifetimeToken ? _lifetimeToken : CancellationToken.None;
+                workerToken = _lifetimeToken;
+                workerCompletion = NewDirectRefreshCompletion();
+                // A new worker may start after the old worker releases admission
+                // but before it finishes completing its callers. Keep both joinable.
+                _directWorkersCompletion = _directWorkersCompletion.IsCompleted
+                    ? workerCompletion.Task
+                    : Task.WhenAll(_directWorkersCompletion, workerCompletion.Task);
                 startWorker = true;
                 completion = _directCurrentCompletion.Task;
             }
@@ -675,11 +824,11 @@ public sealed class TemplateEngine
         }
 
         if (startWorker)
-            _ = RunDirectRefreshLoopAsync(workerToken);
+            _ = RunDirectRefreshLoopAsync(workerToken, workerCompletion!);
         return ct.CanBeCanceled ? completion.WaitAsync(ct) : completion;
     }
 
-    private async Task RunDirectRefreshLoopAsync(CancellationToken ct)
+    private async Task RunDirectRefreshLoopAsync(CancellationToken ct, TaskCompletionSource workerCompletion)
     {
         try
         {
@@ -732,6 +881,10 @@ public sealed class TemplateEngine
         catch (Exception ex)
         {
             StopDirectRefresh(canceled: false, ex, ct);
+        }
+        finally
+        {
+            workerCompletion.TrySetResult();
         }
     }
 
@@ -1204,9 +1357,7 @@ public sealed class TemplateEngine
 
     private void ScheduleNetworkHashrateRefresh()
     {
-        CancellationToken ct;
-        lock (_directRefreshLock)
-            ct = _hasLifetimeToken ? _lifetimeToken : CancellationToken.None;
+        var ct = _lifetimeToken;
 
         lock (_networkHashrateLock)
         {
@@ -1260,6 +1411,7 @@ public sealed class TemplateEngine
             job.Epoch = epoch;
             lock (_jobLock)
             {
+                var now = RetentionNow;
                 if (authoritative)
                 {
                     if (_active.Source == TemplateSource.P2pFast && job.Height < _active.Height)
@@ -1270,19 +1422,18 @@ public sealed class TemplateEngine
                     // A non-clean replacement keeps issued fast work valid on the same parent.
                     if (clean && _active.Source == TemplateSource.P2pFast)
                     {
-                        var now = DateTimeOffset.UtcNow;
-                        var candidateUntil = now.AddSeconds(_cfg.Runtime.RetiredJobMaxAgeSecs);
-                        var shareGraceUntil = now.AddMilliseconds(_cfg.Stratum.LateShareGraceMs);
+                        var candidateUntil = now.Add(TimeSpan.FromSeconds(_cfg.Runtime.RetiredJobMaxAgeSecs));
+                        var shareGraceUntil = now.Add(TimeSpan.FromMilliseconds(_cfg.Stratum.LateShareGraceMs));
                         foreach (var entry in _jobs)
                         {
-                            if (entry.Job.Source == TemplateSource.P2pFast && !entry.FastBlockCandidateUntil.HasValue)
+                            if (entry.Job.Source == TemplateSource.P2pFast && !entry.FastBlockCandidateDeadline.HasValue)
                             {
                                 entry.RetiredByEpoch ??= epoch;
-                                entry.RetiredAt ??= now;
-                                entry.FastBlockCandidateUntil = candidateUntil;
+                                entry.RetiredTimestamp ??= now;
+                                entry.FastBlockCandidateDeadline = candidateUntil;
                                 // On the same parent, a clean notification starts grace only after delivery.
                                 if (ClassifyGbtTip(entry.Job, job.PrevhashBe, job.Height) != GbtTipRelation.SameTip)
-                                    entry.FastShareGraceUntil = shareGraceUntil;
+                                    entry.FastShareGraceDeadline = shareGraceUntil;
                             }
                         }
                     }
@@ -1297,7 +1448,7 @@ public sealed class TemplateEngine
                         if (!entry.RetiredByEpoch.HasValue)
                         {
                             entry.RetiredByEpoch = epoch;
-                            entry.RetiredAt = DateTimeOffset.UtcNow;
+                            entry.RetiredTimestamp = now;
                         }
                     }
                 }
@@ -1307,8 +1458,8 @@ public sealed class TemplateEngine
                     _retainedTransactionBytes + job.TransactionBytes);
                 if (job.JobKey != 0)
                     _jobsByKey[job.JobKey] = registration;
-                TrimNonRetiredJobsLocked();
-                ReclaimJobsLocked(DateTimeOffset.UtcNow);
+                TrimNonRetiredJobsLocked(now);
+                ReclaimJobsLocked(now);
                 // Publishing a job changes the lookup even when reclaim itself is a no-op:
                 // the new key and any clean-retired flags must become visible atomically.
                 PublishJobLookupSnapshotLocked();
@@ -1322,7 +1473,7 @@ public sealed class TemplateEngine
         _notifySignal.Writer.TryWrite(true);
     }
 
-    private void TrimNonRetiredJobsLocked()
+    private void TrimNonRetiredJobsLocked(JobRetentionTime now)
     {
         var keep = Math.Max(1, _cfg.Runtime.KeepOldJobs + 1);
         var nonRetired = 0;
@@ -1342,11 +1493,11 @@ public sealed class TemplateEngine
                 continue;
             }
 
-            RemoveJobAtLocked(i, DateTimeOffset.UtcNow);
+            RemoveJobAtLocked(i, now);
         }
     }
 
-    private bool ReclaimJobsLocked(DateTimeOffset now)
+    private bool ReclaimJobsLocked(JobRetentionTime now, bool useUtc = false)
     {
         var grace = TimeSpan.FromMilliseconds(_cfg.Stratum.LateShareGraceMs);
         var maxAge = TimeSpan.FromSeconds(_cfg.Runtime.RetiredJobMaxAgeSecs);
@@ -1376,11 +1527,13 @@ public sealed class TemplateEngine
             if (!entry.RetiredByEpoch.HasValue)
                 continue;
 
-            var barrierAndGraceComplete = entry.BroadcastCompletedAt.HasValue &&
-                now - entry.BroadcastCompletedAt.Value >= grace;
-            var hardAgeExceeded = entry.RetiredAt.HasValue && now - entry.RetiredAt.Value >= maxAge;
+            var barrierAndGraceComplete = entry.BroadcastCompletedTimestamp.HasValue &&
+                now.HasElapsedSince(entry.BroadcastCompletedTimestamp.Value, grace, useUtc);
+            var hardAgeExceeded = entry.RetiredTimestamp.HasValue &&
+                now.HasElapsedSince(entry.RetiredTimestamp.Value, maxAge, useUtc);
             var overMemoryBound = retiredCount > _cfg.Runtime.MaxRetiredJobs;
-            if (entry.FastBlockCandidateUntil > now && !overMemoryBound)
+            if (entry.FastBlockCandidateDeadline.HasValue &&
+                !now.HasReached(entry.FastBlockCandidateDeadline.Value, useUtc) && !overMemoryBound)
                 continue;
             if (!barrierAndGraceComplete && !hardAgeExceeded && !overMemoryBound)
                 continue;
@@ -1389,8 +1542,8 @@ public sealed class TemplateEngine
             retiredCount--;
         }
 
-        RemoveExpiredTombstones(_expiredJobIds, now);
-        lookupChanged |= RemoveExpiredTombstones(_expiredJobKeys, now);
+        RemoveExpiredTombstones(_expiredJobIds, now, useUtc);
+        lookupChanged |= RemoveExpiredTombstones(_expiredJobKeys, now, useUtc);
         return lookupChanged;
     }
 
@@ -1402,19 +1555,19 @@ public sealed class TemplateEngine
         {
             jobs[index++] = new JobLookupSnapshotEntry(
                 pair.Key, pair.Value.Job, pair.Value.RetiredByEpoch.HasValue,
-                pair.Value.FastBlockCandidateUntil, pair.Value.FastShareGraceUntil);
+                pair.Value.FastBlockCandidateDeadline?.Timestamp, pair.Value.FastShareGraceDeadline?.Timestamp);
         }
 
         var expired = new ExpiredJobLookupEntry[_expiredJobKeys.Count];
         index = 0;
         foreach (var pair in _expiredJobKeys)
-            expired[index++] = new ExpiredJobLookupEntry(pair.Key, pair.Value);
+            expired[index++] = new ExpiredJobLookupEntry(pair.Key, pair.Value.Timestamp);
 
         Volatile.Write(ref _jobLookupSnapshot, new JobLookupSnapshot(jobs, expired));
         Interlocked.Increment(ref _jobLookupSnapshotPublicationCount);
     }
 
-    private bool RemoveJobAtLocked(int index, DateTimeOffset now)
+    private bool RemoveJobAtLocked(int index, JobRetentionTime now)
     {
         var job = _jobs[index].Job;
         RememberExpiredLocked(job, now);
@@ -1428,14 +1581,14 @@ public sealed class TemplateEngine
     }
 
     private static bool RemoveExpiredTombstones<TKey>(
-        Dictionary<TKey, DateTimeOffset> tombstones,
-        DateTimeOffset cutoff)
+        Dictionary<TKey, JobRetentionTime> tombstones,
+        JobRetentionTime cutoff, bool useUtc)
         where TKey : notnull
     {
         List<TKey>? expiredKeys = null;
         foreach (var pair in tombstones)
         {
-            if (pair.Value <= cutoff)
+            if (cutoff.HasReached(pair.Value, useUtc))
                 (expiredKeys ??= new List<TKey>()).Add(pair.Key);
         }
 
@@ -1447,11 +1600,11 @@ public sealed class TemplateEngine
         return true;
     }
 
-    private void RememberExpiredLocked(JobTemplate job, DateTimeOffset now)
+    private void RememberExpiredLocked(JobTemplate job, JobRetentionTime now)
     {
         var tombstoneLifetime = TimeSpan.FromSeconds(
             Math.Max(_cfg.Runtime.RetiredJobMaxAgeSecs, 5));
-        var expiresAt = now + tombstoneLifetime;
+        var expiresAt = now.Add(tombstoneLifetime);
         _expiredJobIds[job.JobId] = expiresAt;
         if (job.JobKey != 0)
             _expiredJobKeys[job.JobKey] = expiresAt;
@@ -1651,12 +1804,12 @@ internal readonly record struct JobLookupSnapshotEntry(
     ulong JobKey,
     JobTemplate Job,
     bool Retired,
-    DateTimeOffset? BlockCandidateUntil,
-    DateTimeOffset? ShareGraceUntil);
+    long? BlockCandidateDeadline,
+    long? ShareGraceDeadline);
 
 internal readonly record struct ExpiredJobLookupEntry(
     ulong JobKey,
-    DateTimeOffset ExpiresAt);
+    long ExpiresAt);
 
 public readonly record struct JobLookupResult(JobLookupStatus Status, JobTemplate? Job);
 
@@ -1673,10 +1826,23 @@ internal sealed class JobRegistration(JobTemplate job)
 {
     public JobTemplate Job { get; } = job;
     public long? RetiredByEpoch { get; set; }
-    public DateTimeOffset? RetiredAt { get; set; }
-    public DateTimeOffset? BroadcastCompletedAt { get; set; }
-    public DateTimeOffset? FastBlockCandidateUntil { get; set; }
-    public DateTimeOffset? FastShareGraceUntil { get; set; }
+    public JobRetentionTime? RetiredTimestamp { get; set; }
+    public JobRetentionTime? BroadcastCompletedTimestamp { get; set; }
+    public JobRetentionTime? FastBlockCandidateDeadline { get; set; }
+    public JobRetentionTime? FastShareGraceDeadline { get; set; }
+}
+
+// Production uses only Timestamp (elapsed TimeSpan ticks). The immutable UTC
+// shadow preserves explicit-UTC completion/reclaim APIs across clock adjustments.
+internal readonly record struct JobRetentionTime(long Timestamp, DateTimeOffset Utc)
+{
+    public JobRetentionTime Add(TimeSpan duration) => new(Timestamp + duration.Ticks, Utc + duration);
+
+    public bool HasReached(JobRetentionTime deadline, bool useUtc) =>
+        useUtc ? Utc >= deadline.Utc : Timestamp >= deadline.Timestamp;
+
+    public bool HasElapsedSince(JobRetentionTime start, TimeSpan duration, bool useUtc) =>
+        useUtc ? Utc - start.Utc >= duration : Timestamp - start.Timestamp >= duration.Ticks;
 }
 
 internal enum GbtTipRelation

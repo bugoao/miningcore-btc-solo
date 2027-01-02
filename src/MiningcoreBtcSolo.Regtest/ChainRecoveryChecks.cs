@@ -548,7 +548,14 @@ internal static class ChainRecoveryChecks
                 throw new InvalidOperationException("miner disconnected before the RPC outage grace expired");
 
             node.Offline = false;
-            await node.RefreshAsync();
+            // A failed in-flight tip probe can invalidate the first recovery GBT.
+            // Reconnect only after a current generation has actually restored work.
+            while (engine.MiningSuspended)
+            {
+                await node.RefreshAsync().WaitAsync(cts.Token);
+                if (engine.MiningSuspended)
+                    await Task.Delay(25, cts.Token);
+            }
             using var recovered = new StratumMinerClient();
             await recovered.ConnectAsync("127.0.0.1", port);
             await recovered.SubscribeAsync("fast-grace-recovered/1.0");
@@ -882,6 +889,7 @@ internal static class ChainRecoveryChecks
 
         public async ValueTask DisposeAsync()
         {
+            await Engine.StopAsync();
             await SubmitQueue.StopAsync(TimeSpan.FromSeconds(2));
             _rpc.Dispose();
             _listener.Close();

@@ -581,9 +581,15 @@ public sealed class P2pFastPeer
                     ct,
                     cmd);
         }
-        else
+        else if (cmd is "version" or "verack" or "ping" or "getheaders" or "headers" or "inv")
         {
             payload = await ReadExactAsync(stream, (int)len, ct, "payload", cmd);
+        }
+        else
+        {
+            // The session ignores other commands. Drain their full frame without
+            // retaining a potentially multi-megabyte payload or losing framing.
+            (payload, _) = await ReadPrefixAndDiscardAsync(stream, (int)len, 0, null, ct, cmd);
         }
 
         if (earlyHeaderTask != null)

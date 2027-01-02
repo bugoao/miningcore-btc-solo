@@ -51,6 +51,7 @@ if (!IsKnownMode(mode))
 ValidationArtifacts.WriteRunHeader();
 if (mode == "vardiff")
 {
+    await StratumTimingChecks.RunAsync();
     RunVarDiffChecks();
     return;
 }
@@ -71,6 +72,7 @@ if (mode == "p2p-admin")
 }
 if (mode == "shutdown")
 {
+    await TemplateLifecycleChecks.RunAsync();
     await RunConcurrentSubmissionCheckAsync();
     await SubmissionBroadcastChecks.RunAsync();
     await RunFailedShutdownCheckAsync();
@@ -80,6 +82,7 @@ if (mode == "shutdown")
 }
 if (mode == "safety")
 {
+    await ClockRetirementChecks.RunAsync();
     await RunSafetyRegressionChecksAsync();
     return;
 }
@@ -952,18 +955,27 @@ static async Task RunP2pPeerManagementApiChecksAsync()
             var runtimeOnlyTask = runtimeOnlyManager.RunAsync(runtimeOnlyCts.Token);
             try
             {
-                if (!runtimeOnlyManager.IsEnabled || (await runtimeOnlyManager.GetPeersAsync()).Count != 0)
-                    throw new InvalidOperationException("UUID-only P2P manager did not start empty and enabled");
+                var restoredPeers = await runtimeOnlyManager.GetPeersAsync();
+                if (!runtimeOnlyManager.IsEnabled || restoredPeers.Count != 1 ||
+                    !restoredPeers[0].IsManaged || restoredPeers[0].Peer != "127.0.0.1:9")
+                    throw new InvalidOperationException("UUID-only P2P manager did not restore exactly the saved fixed peer while enabled");
                 var runtimeOnlyAutoStatus = await runtimeOnlyManager.GetAutoStatusAsync();
                 if (runtimeOnlyAutoStatus.Available || runtimeOnlyAutoStatus.BlacklistedPeers != 1 ||
                     !runtimeOnlyAutoStatus.BlacklistedPeerSample.Contains("127.0.0.1:8", StringComparer.OrdinalIgnoreCase) ||
                     !(await runtimeOnlyManager.GetPeersAsync()).Any(peer => peer.IsManaged && peer.Peer == "127.0.0.1:9"))
                     throw new InvalidOperationException("current state snapshot or off-mainnet status was not restored");
-                await runtimeOnlyManager.AddPeerAsync("127.0.0.1:9");
+                try
+                {
+                    await runtimeOnlyManager.AddPeerAsync("127.0.0.1:9");
+                    throw new InvalidOperationException("duplicate restored fixed peer was unexpectedly accepted");
+                }
+                catch (InvalidOperationException ex) when (
+                    ex.Message.Contains("already configured", StringComparison.OrdinalIgnoreCase))
+                { }
                 runtimeOnlyAutoStatus = await runtimeOnlyManager.GetAutoStatusAsync();
                 if (runtimeOnlyAutoStatus.BlacklistedPeers != 1 ||
                     !(await runtimeOnlyManager.GetPeersAsync()).Any(peer => peer.IsManaged && peer.Peer == "127.0.0.1:9"))
-                    throw new InvalidOperationException("manual add did not preserve the unrelated blacklist entry");
+                    throw new InvalidOperationException("duplicate peer rejection did not preserve the saved peer and unrelated blacklist entry");
                 try
                 {
                     await runtimeOnlyManager.UpdateAutoSettingsAsync(
@@ -2775,6 +2787,7 @@ static async Task RunP2pHeaderReadAndTruncationChecksAsync()
 
 static async Task RunSafetyRegressionChecksAsync()
 {
+    await P2pMessageReadChecks.RunAsync();
     SerializationChecks.RunConfigurationChecks();
     await RpcTimeoutChecks.RunAsync();
     await BlockHistoryChecks.RunAsync();

@@ -21,6 +21,7 @@ public sealed class StratumServer
     private const double NetworkDifficultySafetyFactor = 0.999999;
 
     private readonly AppConfig _cfg;
+    private readonly TimeProvider _timeProvider;
     private readonly TemplateEngine _engine;
     private readonly MetricsStore _metrics;
     private readonly ConcurrentDictionary<Guid, ClientSession> _clients = new();
@@ -33,8 +34,15 @@ public sealed class StratumServer
     private int _subscribedCount;
 
     public StratumServer(AppConfig cfg, TemplateEngine engine, MetricsStore metrics)
+        : this(cfg, engine, metrics, TimeProvider.System)
     {
+    }
+
+    internal StratumServer(AppConfig cfg, TemplateEngine engine, MetricsStore metrics, TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
         _cfg = cfg;
+        _timeProvider = timeProvider;
         _engine = engine;
         _metrics = metrics;
         _extranonceLeases = new ExtranonceLeasePool(cfg.Stratum.Extranonce1Size);
@@ -154,7 +162,7 @@ public sealed class StratumServer
             {
                 // Application-level reads/writes still detect disconnects.
             }
-            var session = new ClientSession(tcp, _cfg, _metrics);
+            var session = new ClientSession(tcp, _cfg, _metrics, _timeProvider);
             _clients[session.Id] = session;
             _metrics.SetConnections(_clients.Count);
             // peer=ip:port for DDoS / abuse triage (logs only; dashboard still en1+UA).
@@ -329,18 +337,17 @@ public sealed class StratumServer
 
     private void TrackCleanBroadcast(long epoch, IReadOnlyList<ClientSession> recipients)
     {
-        var now = DateTimeOffset.UtcNow;
         _metrics.RecordCleanBroadcast();
         if (recipients.Count == 0)
         {
-            _engine.MarkCleanBroadcastComplete(epoch, now);
+            _engine.MarkCleanBroadcastComplete(epoch);
             return;
         }
 
         var barrier = new CleanBroadcastBarrier(
             epoch,
             recipients.ToArray(),
-            now.AddMilliseconds(_cfg.Stratum.CleanBroadcastTimeoutMs));
+            _timeProvider.GetTimestamp());
         lock (_cleanBarrierLock)
             _cleanBarriers.Add(barrier);
     }
@@ -355,7 +362,6 @@ public sealed class StratumServer
                 if (_engine.RpcWorkExpired)
                     DisconnectExpiredRpcClients();
 
-                var now = DateTimeOffset.UtcNow;
                 CleanBroadcastBarrier[] barriers;
                 lock (_cleanBarrierLock)
                     barriers = _cleanBarriers.ToArray();
@@ -368,7 +374,8 @@ public sealed class StratumServer
                         !client.WriterUnavailable &&
                         client.LastWrittenJobEpoch < barrier.Epoch).ToArray();
 
-                    if (pending.Length > 0 && now < barrier.Deadline)
+                    if (pending.Length > 0 && _timeProvider.GetElapsedTime(barrier.StartedTimestamp) <
+                        TimeSpan.FromMilliseconds(_cfg.Stratum.CleanBroadcastTimeoutMs))
                         continue;
 
                     if (pending.Length > 0)
@@ -390,10 +397,10 @@ public sealed class StratumServer
                         if (!_cleanBarriers.Remove(barrier))
                             continue;
                     }
-                    _engine.MarkCleanBroadcastComplete(barrier.Epoch, now);
+                    _engine.MarkCleanBroadcastComplete(barrier.Epoch);
                 }
 
-                _engine.ReclaimRetiredJobs(now);
+                _engine.ReclaimRetiredJobs();
                 var minimumEpoch = _engine.MinimumRetainedEpoch;
                 if (minimumEpoch != Volatile.Read(ref _lastPrunedMinimumEpoch))
                 {
@@ -953,7 +960,7 @@ public sealed class StratumServer
             {
                 session.ResetDifficulty(
                     ClampDifficultyForJob(_cfg.Difficulty, _cfg.Difficulty.Default, job),
-                    DateTimeOffset.UtcNow);
+                    _timeProvider.GetUtcNow());
                 QueueAssignedJob(
                     session,
                     job,
@@ -967,7 +974,7 @@ public sealed class StratumServer
                         _cfg.Difficulty,
                         _cfg.Difficulty.Default,
                         JobTemplate.Empty()),
-                    DateTimeOffset.UtcNow);
+                    _timeProvider.GetUtcNow());
                 QueueDifficulty(session, session.Difficulty);
             }
         }
@@ -1136,7 +1143,7 @@ public sealed class StratumServer
                 await session.VarDiffLock.WaitAsync();
                 try
                 {
-                    session.ResetVarDiffWindow(DateTimeOffset.UtcNow);
+                    session.ResetVarDiffWindow(_timeProvider.GetUtcNow());
                     session.SetPendingDifficulty(next);
                 }
                 finally
@@ -1541,8 +1548,8 @@ public sealed class StratumServer
         if (session.PendingDifficulty.HasValue)
             return Task.CompletedTask;
 
-        var now = DateTimeOffset.UtcNow;
-        var elapsed = Math.Max(0.05, (now - session.LastRetarget).TotalSeconds);
+        var now = _timeProvider.GetUtcNow();
+        var elapsed = Math.Max(0.05, session.VarDiffElapsedSeconds);
         var shares = session.ShareCount;
         var work = session.AccumulatedWork;
         var previous = session.Difficulty;
@@ -1644,7 +1651,7 @@ public sealed class StratumServer
         }
 
         var previous = session.Difficulty;
-        session.ResetDifficulty(next, DateTimeOffset.UtcNow);
+        session.ResetDifficulty(next, _timeProvider.GetUtcNow());
         _metrics.TouchWorker(ToWorkerIdentity(session), session.Difficulty);
         if (SoloLog.MinLevel <= SoloLogLevel.Debug)
         {
@@ -1675,7 +1682,7 @@ public sealed class StratumServer
             return null;
 
         var previous = session.Difficulty;
-        session.ResetDifficulty(next, DateTimeOffset.UtcNow);
+        session.ResetDifficulty(next, _timeProvider.GetUtcNow());
         _metrics.TouchWorker(ToWorkerIdentity(session), session.Difficulty);
         SoloLog.Info("share difficulty clamped to network target",
             ("peer", session.RemoteEndpoint),
@@ -2224,7 +2231,9 @@ internal sealed class ClientSession : IDisposable
     public double BestDiff { get; set; }
     public bool VersionRolling { get; set; }
     public uint VersionMask { get; set; } = 0x1fffe000;
-    public DateTimeOffset LastRetarget { get; set; } = DateTimeOffset.UtcNow;
+    /// <summary>UTC window marker retained for diagnostics; elapsed decisions use the monotonic clock.</summary>
+    public DateTimeOffset LastRetarget { get; set; }
+    public double VarDiffElapsedSeconds => _timeProvider.GetElapsedTime(_lastRetargetTimestamp).TotalSeconds;
     /// <summary>Updated on inbound lines while the handshake idle watchdog is relevant.</summary>
     public DateTimeOffset LastActivityUtc { get; set; } = DateTimeOffset.UtcNow;
     public int ShareCount { get; set; }
@@ -2246,6 +2255,8 @@ internal sealed class ClientSession : IDisposable
     private readonly Task _writerTask;
     private readonly TimeSpan _writeTimeout;
     private readonly MetricsStore? _metrics;
+    private readonly TimeProvider _timeProvider;
+    private long _lastRetargetTimestamp;
     private readonly AcceptedShareTracker _submittedShares = new();
     private readonly WorkAssignmentTracker _workAssignments = new();
     private readonly MerkleRootCache _merkleRootCache = new();
@@ -2256,7 +2267,14 @@ internal sealed class ClientSession : IDisposable
     private long _lastWrittenJobEpoch;
 
     public ClientSession(TcpClient tcp, AppConfig cfg, MetricsStore? metrics = null)
+        : this(tcp, cfg, metrics, TimeProvider.System)
     {
+    }
+
+    internal ClientSession(TcpClient tcp, AppConfig cfg, MetricsStore? metrics, TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        _timeProvider = timeProvider;
         SessionId = Id.ToString("N");
         Tcp = tcp;
         Stream = tcp.GetStream();
@@ -2277,6 +2295,8 @@ internal sealed class ClientSession : IDisposable
         _writerTask = RunWriterAsync();
         Difficulty = cfg.Difficulty.Default;
         Target = ShareTarget.FromDifficulty(Difficulty);
+        LastRetarget = _timeProvider.GetUtcNow();
+        _lastRetargetTimestamp = _timeProvider.GetTimestamp();
         LastActivityUtc = DateTimeOffset.UtcNow;
     }
 
@@ -2688,6 +2708,7 @@ internal sealed class ClientSession : IDisposable
     public void ResetVarDiffWindow(DateTimeOffset now)
     {
         LastRetarget = now;
+        _lastRetargetTimestamp = _timeProvider.GetTimestamp();
         ShareCount = 0;
         AccumulatedWork = 0;
     }
@@ -3418,14 +3439,14 @@ internal sealed class MerkleRootCache
 
 internal sealed class CleanBroadcastBarrier
 {
-    public CleanBroadcastBarrier(long epoch, ClientSession[] clients, DateTimeOffset deadline)
+    public CleanBroadcastBarrier(long epoch, ClientSession[] clients, long startedTimestamp)
     {
         Epoch = epoch;
         Clients = clients;
-        Deadline = deadline;
+        StartedTimestamp = startedTimestamp;
     }
 
     public long Epoch { get; }
     public ClientSession[] Clients { get; }
-    public DateTimeOffset Deadline { get; }
+    public long StartedTimestamp { get; }
 }
